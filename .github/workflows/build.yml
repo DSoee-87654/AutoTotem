@@ -1,0 +1,28 @@
+name: PvP Bot
+on:
+  push:
+    branches: [pvpbot]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xmake-io/github-action-setup-xmake@v1
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r28c
+      - name: Build
+        run: |
+          xmake f -y -p android -a arm64-v8a -m release --ndk=${{ steps.ndk.outputs.ndk-path }}
+          xmake -y
+      - name: Publish the mod as a direct download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete pvpbot --yes --cleanup-tag || true
+          gh release create pvpbot build/android/arm64-v8a/release/PvpBot.mcmod LICENSE \
+            --target "$GITHUB_SHA" --title "PvP Bot" --notes "PvP bot for your own world. Based on BedrockTools (MIT)."
