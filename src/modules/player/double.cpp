@@ -5,7 +5,6 @@
 
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/events/EventBus.hpp>
-#include <pl/ModMenu.hpp>
 
 #include "core/memory/Hooks.hpp"
 
@@ -25,7 +24,6 @@ namespace {
 std::atomic_bool breakOn = false;
 std::atomic_bool buildOn = false;
 std::atomic<long long> serverTickAt = 0;
-constexpr const char* StatusId = "double.bedrocktools.Double Break";
 
 using ServerTickFn = void (*)(void*);
 using DestroyBlockFn = bool (*)(void*, const void*, std::uint8_t);
@@ -171,27 +169,6 @@ void findDestroyBlock(void* gameMode) {
     }
 }
 
-// A short line on the screen that says which parts the game really calls.
-void showStatus() {
-    static int ticks = 0;
-    if (++ticks % 10 != 0) return;
-    if (!breakOn && !buildOn) {
-        pl::modmenu::submitDrawCommands(StatusId, {});
-        return;
-    }
-    pl::modmenu::DrawCommand line;
-    line.type = pl::modmenu::DrawCommandType::Text;
-    line.x = 60.0f;
-    line.y = 120.0f;
-    line.color = 0xFFFFFF00U;
-    line.size = 32.0f;
-    line.text = "World " + std::to_string(ownWorld() ? 1 : 0) + " (" + std::to_string(tickSlotsHooked) +
-                ")  Break " + std::to_string(breakCalls.load()) + "/" + std::to_string(extraBroken.load()) +
-                (layoutProblem ? " (layout)" : "") + "  Build " +
-                std::to_string(buildCalls.load()) + "  Extra " + std::to_string(extraBlocks.load());
-    pl::modmenu::submitDrawCommands(StatusId, std::span<const pl::modmenu::DrawCommand>(&line, 1));
-}
-
 void installHooks() {
     static bool done = false;
     if (done) return;
@@ -205,7 +182,6 @@ void installHooks() {
     }
     __android_log_print(ANDROID_LOG_INFO, "Double", "server slots %d", tickSlotsHooked);
 
-    events::bus().subscribe<events::LocalPlayerTickEvent>([](auto&) { showStatus(); });
     events::bus().subscribe<events::GameModeActionEvent>([](auto& event) {
         if (event.action == events::GameModeAction::StartBuildBlock) ++buildCalls;
         if (event.action == events::GameModeAction::StartBuildBlock ||
