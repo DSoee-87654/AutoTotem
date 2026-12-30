@@ -1,0 +1,524 @@
+{
+ "build": "1.26.71.1",
+ "build_id": "fe42af0577971740c92ff18cd32978ef4287d824",
+ "sha256": "7ae9279191234d091f3c987ecb08014c45ee220e2bd735f3a63bae28c0e8d329",
+ "functions": [
+  [
+   "ServerPlayerTick",
+   "0xed02078",
+   "void ServerPlayer::normalTick()",
+   "slot 25 (+0xc8) of both ServerPlayer tables; runs on the server thread",
+   "table swap"
+  ],
+  [
+   "ContainerManager",
+   "0xfc3de00",
+   "std::weak_ptr<ContainerManagerModel> Player::getContainerManagerModel()",
+   "copies Player +0x590/+0x598, result through x8",
+   "call"
+  ],
+  [
+   "EnchantSeedGet",
+   "0xfc3c298",
+   "int Player::getEnchantmentSeed()",
+   "Player +0xaf0; saved under \"EnchantmentSeed\" (0xfc2f6a8), loaded at 0xfc2e198",
+   "call"
+  ],
+  [
+   "EnchantSeedSet",
+   "0xfc3c2a0",
+   "void Player::setEnchantmentSeed(int)",
+   "the setter used by the SetEnchantmentSeed player action (0xc5e34a4) and StartGame (0x981ddc8)",
+   "call"
+  ],
+  [
+   "EnchantRecalculate",
+   "0xfa5238c",
+   "void EnchantingContainerManagerModel::recalculateOptions()",
+   "seeds the random source from 0xfc3c298, counts bookshelves, builds three options, stores them at +0x140, sends PlayerEnchantOptionsPacket (table 0x13d08440)",
+   "call"
+  ],
+  [
+   "TradeRefresh",
+   "0xbb19f10",
+   "bool EconomyTradeableComponent::_generateTrades()",
+   "keeps the list if +0x20 is set and +0x80 equals +0x40; otherwise builds a list from the trade table with the level's random source",
+   "call"
+  ],
+  [
+   "TradeOffers",
+   "0xbb191f8",
+   "MerchantRecipeList* EconomyTradeableComponent::getOffers()",
+   "converts old villagers when +0x98 is set, then 0xbb19f10, returns +0x20",
+   "call"
+  ],
+  [
+   "ActorTradeOffers",
+   "0xf5b3b8c",
+   "MerchantRecipeList* Actor::getTradeOffers()",
+   "component lookup 0xed58c0e2, else the older TradeableComponent 0x9338d653",
+   "call"
+  ],
+  [
+   "ActorTradePacket",
+   "0xf5b49c4",
+   "UpdateTradePacket Actor::makeUpdateTradePacket(ContainerID)",
+   "only caller is ServerPlayer::openTrading (0xed0635c); result through x8, under 0x98 bytes",
+   "call"
+  ],
+  [
+   "ActorUniqueId",
+   "0xf58c7ac",
+   "ActorUniqueID const& Actor::getOrCreateUniqueID()",
+   "component lookup 0x18f957af",
+   "call"
+  ],
+  [
+   "ActorIsClientSide",
+   "0xf590280",
+   "bool Actor::isClientSide()",
+   "Level table +0x9f0",
+   "call"
+  ],
+  [
+   "SyncedHas",
+   "0xf2efdec",
+   "bool SynchedActorData::hasData(ushort)",
+   "data of an actor starts at +0x140 (0xf583950)",
+   "call"
+  ],
+  [
+   "SyncedInt",
+   "0xf2d83ec",
+   "int SynchedActorData::getInt(ushort)",
+   "101 trade tier, 102 highest tier, 103 trade experience (0xbb19d50, 0xbb18ab0)",
+   "call"
+  ],
+  [
+   "PlayerLevel",
+   "0xfc3054c",
+   "int Player::getPlayerLevel()",
+   "used by the enchanting level check (0x80adb9c)",
+   "call"
+  ],
+  [
+   "TradeResult",
+   "0xfa95520",
+   "void Trade2ContainerManagerController::updateResult(bool)",
+   "fills trade2_result_item from the selected offer; called with false after every selection (0xfa95f88)",
+   "call"
+  ],
+  [
+   "LocalOpenTrading",
+   "0xa4fc208",
+   "void LocalPlayer::openTrading(ActorUniqueID const&, bool)",
+   "LocalPlayer table +0x608; called for every UpdateTradePacket (0x9ee7dd8)",
+   "table swap"
+  ],
+  [
+   "EnchantScreenCtor",
+   "0x7c11edc",
+   "EnchantingScreenController::EnchantingScreenController(...)",
+   "registers button.enchant and #enchant_buttons bindings; arguments in x0-x4",
+   "hook"
+  ],
+  [
+   "EnchantScreenDtor",
+   "0x7c12ff0",
+   "EnchantingScreenController::~EnchantingScreenController()",
+   "slot 0 of table 0x139c4868",
+   "hook"
+  ],
+  [
+   "TradeScreenCtor",
+   "0x9b8df14",
+   "Trade2ScreenController::Trade2ScreenController(...)",
+   "registers button.trade and trade_toggle; arguments in x0-x2; only caller 0x9303910",
+   "hook"
+  ],
+  [
+   "TradeScreenDtor",
+   "0x9b900c0",
+   "Trade2ScreenController::~Trade2ScreenController()",
+   "slot 0 of table 0x13b695c0",
+   "hook"
+  ],
+  [
+   "ContainerScreenTick",
+   "0x921d77c",
+   "ui::DirtyFlag ContainerScreenController::tick()",
+   "slot 3 of the enchanting table; reports dirty when byte +0xd6a is set",
+   "table swap"
+  ],
+  [
+   "TradeScreenTick",
+   "0x9b901e0",
+   "ui::DirtyFlag Trade2ScreenController::tick()",
+   "slot 3 of the trade table, calls 0x921d77c",
+   "table swap"
+  ],
+  [
+   "RegisterButton",
+   "0x9251c00",
+   "void ScreenController::registerButtonClickHandler(uint, callable const&)",
+   "called with FNV-1a of button.trade (0x9b8e348) and button.enchant (0x7c12320)",
+   "call"
+  ],
+  [
+   "BindBool",
+   "0x925733c",
+   "void ScreenController::bindBool(uint const&, callable&&, callable&&)",
+   "called for #open and #active_enchant",
+   "call"
+  ],
+  [
+   "BindString",
+   "0x9256e58",
+   "void ScreenController::bindString(uint const&, callable&&, callable&&)",
+   "called for #name_label",
+   "call"
+  ],
+  [
+   "BindFloat",
+   "0x9257d04",
+   "void ScreenController::bindFloat(uint const&, callable&&, callable&&)",
+   "called for #exp_bar_and_text_offset_y in the HUD (0x9d99a24)",
+   "call"
+  ],
+  [
+   "AssetDirectory",
+   "0x11adb6c4",
+   "bool DirectoryPackAccessStrategy::getAsset(PathView const&, std::string&, bool)",
+   "slot 9",
+   "table swap"
+  ],
+  [
+   "AssetZip",
+   "0x11abbcf8",
+   "bool ZipPackAccessStrategy::getAsset(...)",
+   "slot 9",
+   "table swap"
+  ],
+  [
+   "AssetBaked",
+   "0x11b38e24",
+   "bool BakedPackAccessStrategy::getAsset(...)",
+   "slot 9",
+   "table swap"
+  ],
+  [
+   "AssetBakedCached",
+   "0x11b39fa0",
+   "bool getAsset(...) of the class derived from Baked",
+   "slot 9, calls 0x11b38e24",
+   "table swap"
+  ],
+  [
+   "AssetEncrypted",
+   "0x11ae18b8",
+   "bool getAsset(...) of the two classes next to Directory",
+   "slot 9 of 0x13fb1a68 and 0x13fafab8",
+   "table swap"
+  ],
+  [
+   "AssetSubpack",
+   "0x11add950",
+   "bool getAsset(...) of the class that adds a folder in front of the path",
+   "slot 9 of 0x13fb0c98, joins +0x108 and the path with '/'",
+   "table swap"
+  ],
+  [
+   "TradeLevel",
+   "0xfa567d0",
+   "int Trade2ContainerManagerModel::getTradeTier()",
+   "synced data 101 of the trader; every lock in the trading window compares with it (0x9bc7bc0, 0x9bc7cf8, 0x9bc67e8, 0xfa984f4)",
+   "hook"
+  ],
+  [
+   "TradeTitle",
+   "0x9bc6c04",
+   "std::string title(Callable*)",
+   "getter of #name_label, 'trade.nameAndLevel'",
+   "table swap"
+  ],
+  [
+   "TierShown",
+   "0x9bc74d4",
+   "bool shown(Callable*, int const& level)",
+   "getter of #tier_visible: current level + 1 >= level",
+   "table swap"
+  ],
+  [
+   "EnchantText",
+   "0x7c816f4",
+   "std::string text(Callable*, int const& row)",
+   "getter of #runes, reads option +0x58 (0x80ad940)",
+   "table swap"
+  ],
+  [
+   "EnchantNames",
+   "0xfd48978",
+   "std::vector<std::string> ItemEnchants::getEnchantNames()",
+   "used for 'container.enchant.clue' (0x80ae858) on option +8",
+   "call"
+  ],
+  [
+   "ServerOpenTrading",
+   "0xed062dc",
+   "void ServerPlayer::openTrading(ActorUniqueID const&, bool newWindow)",
+   "slot 193 of both ServerPlayer tables; picks the window's model by the flag",
+   "table swap"
+  ],
+  [
+   "TagCtor",
+   "0x11b51f54",
+   "CompoundTag::CompoundTag()",
+   "0x20 bytes, 0x1001259c",
+   "call"
+  ],
+  [
+   "TagPutString",
+   "0x11b539c8",
+   "CompoundTag::putString(std::string const&, std::string)",
+   "'Name' in ItemStackBase::save 0x1001255c",
+   "call"
+  ],
+  [
+   "TagPutByte",
+   "0x11b53644",
+   "CompoundTag::putByte(std::string const&, uint8)",
+   "'Count', same place",
+   "call"
+  ],
+  [
+   "TagPutShort",
+   "0x11b536f4",
+   "CompoundTag::putShort(std::string const&, int16)",
+   "'Damage', same place; 'id' and 'lvl' in 0xfd48ddc",
+   "call"
+  ],
+  [
+   "TagPutCompound",
+   "0x11b53c70",
+   "CompoundTag::putCompound(std::string const&, std::unique_ptr<CompoundTag>)",
+   "'tag', same place; the caller destroys what is left",
+   "call"
+  ],
+  [
+   "TagPut",
+   "0x11b52eac",
+   "CompoundTag::put(std::string&&, std::unique_ptr<Tag>)",
+   "'ench' in ItemStackBase::saveEnchantsToUserData 0x1000f90c",
+   "call"
+  ],
+  [
+   "ListCtor",
+   "0x11b59204",
+   "ListTag::ListTag()",
+   "0x28 bytes, 0xfd48e1c",
+   "call"
+  ],
+  [
+   "ListAdd",
+   "0x11b5b2d0",
+   "ListTag::add(std::unique_ptr<Tag>)",
+   "0xfd48ecc, takes the element",
+   "call"
+  ],
+  [
+   "ItemFromTag",
+   "0x100092f0",
+   "ItemInstance ItemInstance::fromTag(CompoundTag const&)",
+   "result through x8, used by MerchantRecipe load",
+   "call"
+  ],
+  [
+   "ItemCtor",
+   "0x100085dc",
+   "ItemInstance::ItemInstance()",
+   "empty item, 0x80 bytes",
+   "call"
+  ],
+  [
+   "ItemDtor",
+   "0x100185d4",
+   "ItemInstance::~ItemInstance()",
+   "slot 0 of 0x13e9bd78",
+   "call"
+  ],
+  [
+   "ItemAssign",
+   "0x10008d50",
+   "ItemStackBase& ItemStackBase::operator=(ItemStackBase const&)",
+   "ItemInstance::operator= 0xfff06a8 jumps here; copies recipe items into the trading screen, 0x9bc68ac",
+   "call"
+  ],
+  [
+   "ItemIsNull",
+   "0x1000e548",
+   "bool ItemStackBase::isNull()",
+   "asked for the second price item, 0xfcf961c",
+   "call"
+  ],
+  [
+   "ItemSetCount",
+   "0x1000e690",
+   "void ItemStackBase::set(int count)",
+   "sets the price in 0xfcf97ac",
+   "call"
+  ],
+  [
+   "ItemName",
+   "0xfff543c",
+   "std::string Item::getSerializedName()",
+   "value of 'Name' in 0x1001255c",
+   "call"
+  ]
+ ],
+ "tables": [
+  [
+   "ServerPlayerTableA",
+   "0x13db6d08",
+   "ServerPlayer"
+  ],
+  [
+   "ServerPlayerTableB",
+   "0x13dba9a8",
+   "class derived from ServerPlayer"
+  ],
+  [
+   "LocalPlayerTable",
+   "0x13bc81f0",
+   "LocalPlayer"
+  ],
+  [
+   "EnchantModelTable",
+   "0x13e52d78",
+   "EnchantingContainerManagerModel"
+  ],
+  [
+   "TradeModelTable",
+   "0x13e53000",
+   "Trade2ContainerManagerModel"
+  ],
+  [
+   "EnchantScreenTable",
+   "0x139c4868",
+   "EnchantingScreenController"
+  ],
+  [
+   "TradeScreenTable",
+   "0x13b695c0",
+   "Trade2ScreenController"
+  ],
+  [
+   "RecipeListTable",
+   "0x13e812f0",
+   "MerchantRecipeList"
+  ]
+ ],
+ "slots": [
+  [
+   "ServerTickA",
+   "0x13db6d08",
+   25,
+   "ServerPlayerTick"
+  ],
+  [
+   "ServerTickB",
+   "0x13dba9a8",
+   25,
+   "ServerPlayerTick"
+  ],
+  [
+   "OpenTrading",
+   "0x13bc81f0",
+   193,
+   "LocalOpenTrading"
+  ],
+  [
+   "EnchantTick",
+   "0x139c4868",
+   3,
+   "ContainerScreenTick"
+  ],
+  [
+   "TradeTick",
+   "0x13b695c0",
+   3,
+   "TradeScreenTick"
+  ],
+  [
+   "AssetDirectory",
+   "0x13fb0bc0",
+   9,
+   "AssetDirectory"
+  ],
+  [
+   "AssetZip",
+   "0x13faf9e0",
+   9,
+   "AssetZip"
+  ],
+  [
+   "AssetBaked",
+   "0x13fb1ce0",
+   9,
+   "AssetBaked"
+  ],
+  [
+   "AssetBakedCached",
+   "0x13fb1c08",
+   9,
+   "AssetBakedCached"
+  ],
+  [
+   "AssetEncryptedA",
+   "0x13fb1a68",
+   9,
+   "AssetEncrypted"
+  ],
+  [
+   "AssetEncryptedB",
+   "0x13fafab8",
+   9,
+   "AssetEncrypted"
+  ],
+  [
+   "AssetSubpack",
+   "0x13fb0c98",
+   9,
+   "AssetSubpack"
+  ],
+  [
+   "TradeTitle",
+   "0x13b6c1d8",
+   2,
+   "TradeTitle"
+  ],
+  [
+   "TierShown",
+   "0x13b6c280",
+   2,
+   "TierShown"
+  ],
+  [
+   "EnchantText",
+   "0x139c7da0",
+   2,
+   "EnchantText"
+  ],
+  [
+   "ServerOpenA",
+   "0x13db6d08",
+   193,
+   "ServerOpenTrading"
+  ],
+  [
+   "ServerOpenB",
+   "0x13dba9a8",
+   193,
+   "ServerOpenTrading"
+  ]
+ ]
+}

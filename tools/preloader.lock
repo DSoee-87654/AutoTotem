@@ -1,0 +1,4 @@
+# The Preloader SDK LiveReroll is built with. LeviLauncher 1.7.8 carries the matching library.
+repository=https://github.com/LiteLDev/preloader-android
+commit=cc08b40a31471d3e2dedb267f5f17b28da2b0604
+modmenu_sha256=a633886962dbaac2748a04b99dfe1c360c2dda4a2863315450b20bf6d8797c37

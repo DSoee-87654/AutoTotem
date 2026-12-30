@@ -1,0 +1,168 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "LiveReroll",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "layout": {
+      "type": "integer",
+      "default": 2,
+      "minimum": 1,
+      "maximum": 2,
+      "description": "Version of the button places. Leave it."
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "The whole mod."
+    },
+    "wandering_trader": {
+      "type": "boolean",
+      "default": true,
+      "description": "Reroll wandering traders too."
+    },
+    "keep_trades": {
+      "type": "boolean",
+      "default": false,
+      "description": "Keep used offers and, once a villager has traded, those of the levels it has reached."
+    },
+    "mix_trades": {
+      "type": "boolean",
+      "default": true,
+      "description": "Where a villager's own list has only one choice, take a trade of another villager."
+    },
+    "luck": {
+      "type": "integer",
+      "default": 10,
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Chance in percent for every new offer to sell something strong for a single item."
+    },
+    "tooltip": {
+      "type": "boolean",
+      "default": true,
+      "description": "Text next to a mouse or controller pointer."
+    },
+    "hotkey": {
+      "type": "integer",
+      "default": 0,
+      "minimum": 0,
+      "maximum": 1000,
+      "description": "Android key code of the reroll key. 0 is no key."
+    },
+    "enchanting.enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Allow enchantment rerolls."
+    },
+    "enchanting.button": {
+      "type": "boolean",
+      "default": true,
+      "description": "Show the button."
+    },
+    "enchanting.placement": {
+      "type": "string",
+      "enum": [
+        "inside",
+        "free"
+      ],
+      "default": "inside",
+      "description": "Next to the offers, or anywhere on the screen."
+    },
+    "enchanting.nudge_x": {
+      "type": "number",
+      "default": 0.0,
+      "minimum": -5,
+      "maximum": 5,
+      "multipleOf": 0.01,
+      "description": "Next to the offers: move left or right."
+    },
+    "enchanting.nudge_y": {
+      "type": "number",
+      "default": 0.0,
+      "minimum": -5,
+      "maximum": 5,
+      "multipleOf": 0.01,
+      "description": "Next to the offers: move up or down."
+    },
+    "enchanting.place_x": {
+      "type": "number",
+      "default": 9.2,
+      "minimum": 0,
+      "maximum": 10,
+      "multipleOf": 0.01,
+      "description": "Free place: 0 is the left edge of the safe area, 10 the right edge."
+    },
+    "enchanting.place_y": {
+      "type": "number",
+      "default": 5.0,
+      "minimum": 0,
+      "maximum": 10,
+      "multipleOf": 0.01,
+      "description": "Free place: 0 is the top edge of the safe area, 10 the bottom edge."
+    },
+    "enchanting.size": {
+      "type": "integer",
+      "default": 100,
+      "minimum": 60,
+      "maximum": 250,
+      "description": "Button size in percent."
+    },
+    "enchanting.cost": {
+      "type": "integer",
+      "default": 0,
+      "minimum": 0,
+      "maximum": 10,
+      "description": "Experience levels per reroll. Creative never pays."
+    },
+    "trading.enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Allow trade rerolls."
+    },
+    "trading.button": {
+      "type": "boolean",
+      "default": true,
+      "description": "Show the button."
+    },
+    "trading.placement": {
+      "type": "string",
+      "enum": [
+        "inside",
+        "free"
+      ],
+      "default": "inside",
+      "description": "In place of the ? button, or anywhere on the screen."
+    },
+    "trading.place_x": {
+      "type": "number",
+      "default": 9.2,
+      "minimum": 0,
+      "maximum": 10,
+      "multipleOf": 0.01,
+      "description": "Free place: 0 is the left edge of the safe area, 10 the right edge."
+    },
+    "trading.place_y": {
+      "type": "number",
+      "default": 5.0,
+      "minimum": 0,
+      "maximum": 10,
+      "multipleOf": 0.01,
+      "description": "Free place: 0 is the top edge of the safe area, 10 the bottom edge."
+    },
+    "trading.size": {
+      "type": "integer",
+      "default": 100,
+      "minimum": 60,
+      "maximum": 250,
+      "description": "Button size in percent. Free place only."
+    },
+    "trading.cost": {
+      "type": "integer",
+      "default": 0,
+      "minimum": 0,
+      "maximum": 10,
+      "description": "Experience levels per reroll. Creative never pays."
+    }
+  }
+}
