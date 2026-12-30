@@ -28,9 +28,8 @@ std::atomic<long long> serverTickAt = 0;
 constexpr const char* StatusId = "double.bedrocktools.Double Break";
 
 using ServerTickFn = void (*)(void*);
-using ProgressFn = float (*)(void*, void*, void*, void*);
+using DestroyBlockFn = bool (*)(void*, const void*, std::uint8_t);
 ServerTickFn serverTickOriginal = nullptr;
-ProgressFn progressOriginal = nullptr;
 
 // Vtable entries of the server player's tick in Minecraft 1.26.71.1, as LiveReroll uses them.
 constexpr std::string_view BuildId = "fe42af0577971740c92ff18cd32978ef4287d824";
@@ -89,6 +88,7 @@ bool writePointer(std::uintptr_t where, void* value) {
 }
 
 std::atomic<unsigned> breakCalls = 0;
+std::atomic<unsigned> extraBroken = 0;
 std::atomic<unsigned> buildCalls = 0;
 std::atomic<unsigned> extraBlocks = 0;
 int tickSlotsHooked = 0;
@@ -118,10 +118,57 @@ struct ServerTick {
     }
 };
 
-float progressDetour(void* a, void* b, void* c, void* d) {
-    const float progress = progressOriginal(a, b, c, d);
-    ++breakCalls;
-    return breakOn && ownWorld() ? progress * 2.0f : progress;
+// The player's own game modes (creative and survival are different classes). The server's copy of
+// these functions runs on other objects, so it never breaks a second block by itself.
+std::atomic<void*> clientMode = nullptr;
+int layoutProblem = 0;
+
+template <int Slot>
+struct Destroy {
+    static inline DestroyBlockFn original = nullptr;
+    static inline void* target = nullptr;
+
+    static bool detour(void* gameMode, const void* position, std::uint8_t face) {
+        const bool broken = original(gameMode, position, face);
+        if (gameMode != clientMode.load() || !position) return broken;
+        ++breakCalls;
+        if (broken && breakOn && face <= 5 && ownWorld()) {
+            // The block behind the one just broken, seen from the face that was hit.
+            static constexpr int Step[6][3] = {{0,-1,0}, {0,1,0}, {0,0,-1}, {0,0,1}, {-1,0,0}, {1,0,0}};
+            const auto* at = static_cast<const int*>(position);
+            const int behind[3] = {at[0] - Step[face][0], at[1] - Step[face][1], at[2] - Step[face][2]};
+            if (original(gameMode, behind, face)) ++extraBroken;
+        }
+        return broken;
+    }
+};
+
+// Finds destroyBlock in the game mode's function table. The neighbours must be the two functions
+// the mod already knows, otherwise nothing is touched.
+void findDestroyBlock(void* gameMode) {
+    using namespace bedrocktools;
+    using Id = memory::SignatureId;
+    if (!gameMode) return;
+    clientMode = gameMode;
+    void** const table = *static_cast<void***>(gameMode);
+    const auto is = [&](int index, Id a, Id b) {
+        const auto entry = reinterpret_cast<std::uintptr_t>(table[index]);
+        return entry && (entry == memory::resolve(a) || entry == memory::resolve(b));
+    };
+    if (!is(2, Id::GameModeStartDestroyBlock, Id::SurvivalModeStartDestroyBlock) ||
+        !is(6, Id::GameModeStartBuildBlock, Id::SurvivalModeStartBuildBlock)) {
+        layoutProblem = 1;
+        return;
+    }
+    void* const destroy = table[3];
+    if (destroy == Destroy<0>::target || destroy == Destroy<1>::target) return;
+    if (!Destroy<0>::target) {
+        if (hooks::install(destroy, reinterpret_cast<void*>(&Destroy<0>::detour),
+                           reinterpret_cast<void**>(&Destroy<0>::original))) Destroy<0>::target = destroy;
+    } else if (!Destroy<1>::target) {
+        if (hooks::install(destroy, reinterpret_cast<void*>(&Destroy<1>::detour),
+                           reinterpret_cast<void**>(&Destroy<1>::original))) Destroy<1>::target = destroy;
+    }
 }
 
 // A short line on the screen that says which parts the game really calls.
@@ -139,7 +186,8 @@ void showStatus() {
     line.color = 0xFFFFFF00U;
     line.size = 32.0f;
     line.text = "World " + std::to_string(ownWorld() ? 1 : 0) + " (" + std::to_string(tickSlotsHooked) +
-                ")  Break " + std::to_string(breakCalls.load()) + "  Build " +
+                ")  Break " + std::to_string(breakCalls.load()) + "/" + std::to_string(extraBroken.load()) +
+                (layoutProblem ? " (layout)" : "") + "  Build " +
                 std::to_string(buildCalls.load()) + "  Extra " + std::to_string(extraBlocks.load());
     pl::modmenu::submitDrawCommands(StatusId, std::span<const pl::modmenu::DrawCommand>(&line, 1));
 }
@@ -155,15 +203,13 @@ void installHooks() {
         ServerTick<0>::install(found.base);
         ServerTick<1>::install(found.base);
     }
-    const auto progress = memory::resolve(memory::SignatureId::GetDestroyProgress);
-    const bool progressHooked = progress && hooks::install(reinterpret_cast<void*>(progress),
-        reinterpret_cast<void*>(progressDetour), reinterpret_cast<void**>(&progressOriginal));
-    __android_log_print(ANDROID_LOG_INFO, "Double", "server slots %d, break progress %d",
-                        tickSlotsHooked, progressHooked);
+    __android_log_print(ANDROID_LOG_INFO, "Double", "server slots %d", tickSlotsHooked);
 
     events::bus().subscribe<events::LocalPlayerTickEvent>([](auto&) { showStatus(); });
     events::bus().subscribe<events::GameModeActionEvent>([](auto& event) {
         if (event.action == events::GameModeAction::StartBuildBlock) ++buildCalls;
+        if (event.action == events::GameModeAction::StartBuildBlock ||
+            event.action == events::GameModeAction::StartDestroyBlock) findDestroyBlock(event.gameMode);
     });
 }
 
@@ -185,7 +231,7 @@ void afterBuild(StartBuildBlockFn original, void* gameMode, const void* position
 }
 
 DoubleBreakModule::DoubleBreakModule()
-    : Module("Double Break", "Blocks break twice as fast in your own world.") {}
+    : Module("Double Break", "Breaks two blocks in a line in your own world.") {}
 
 void DoubleBreakModule::onInit() {
     installHooks();
