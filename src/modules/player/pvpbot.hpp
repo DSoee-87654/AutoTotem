@@ -26,11 +26,7 @@ private:
     void apply(std::string_view key, std::string_view value);
 
     // Written by the menu thread, read by the game thread.
-    std::atomic<int> m_type{0};
     std::atomic<int> m_difficulty{1};
-    std::atomic<int> m_players{1};
-    std::atomic_bool m_mobs{true};
-    std::atomic_bool m_follow{true};
     std::atomic_bool m_running{false};
     bool m_menuReady = false;
 };

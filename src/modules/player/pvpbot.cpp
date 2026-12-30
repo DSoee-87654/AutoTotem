@@ -2,12 +2,16 @@
 // Built on BedrockTools, Copyright (c) 2026 RadiantByte (MIT).
 // The server tick pattern comes from LiveReroll, Copyright 2026 TheRealBatu (Apache 2.0).
 #include "pvpbot.hpp"
+#include "pvpbot_images.hpp"
+
+#include "core/InventoryAccess.hpp"
 
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/events/Events.hpp>
 #include <bedrocktools/sdk/input/MoveInput.hpp>
 #include <bedrocktools/sdk/world/Actor.hpp>
+#include <bedrocktools/sdk/offsets/Inventory.hpp>
 
 #include <pl/ModMenu.hpp>
 
@@ -19,6 +23,8 @@
 #include <cstdio>
 #include <cstring>
 #include <elf.h>
+#include <fcntl.h>
+#include <iterator>
 #include <link.h>
 #include <span>
 #include <string>
@@ -125,14 +131,17 @@ GetActorsFn getActors = nullptr;
 IsPlayerFn isPlayer = nullptr;
 TurnDeltaFn turnDelta = nullptr;
 AttackFn attack = nullptr;
+using CarriedFn = const void* (*)(const void*);
+CarriedFn carriedItem = nullptr;
+int memoryFile = -1;
 
 constexpr const char* ButtonId = "pvpbot.button";
 constexpr const char* MenuId = "pvpbot.bedrocktools.PvP Bot";
 constexpr std::uint32_t MobCategory = 2;
 
-constexpr const char* TypeNames[] = {"Sword", "Axe", "Mace"};
+enum class Weapon { Hand, Sword, Axe, Mace };
+constexpr const char* WeaponNames[] = {"hand", "sword", "axe", "mace"};
 constexpr const char* DifficultyNames[] = {"Easy", "Hard", "Impossible"};
-constexpr const char* PlayerNames[] = {"Never", "IfHit", "Always"};
 
 struct Level {
     int hitDelay;       // ticks between hits
@@ -153,6 +162,8 @@ int aggressorTicks = 0;
 int lastHurt = 0;
 int cooldown = 0;
 int hits = 0;
+int searchWait = 20;
+int critWait = 0;
 float lastY = 0.0f;
 float fallStartY = 0.0f;
 bool falling = false;
@@ -170,6 +181,7 @@ void forgetPlayer() {
     gameMode = nullptr;
     gameModeTable = nullptr;
     gameModeOffset = -1;
+    searchWait = 20;
     aggressor.clear();
     aggressorTicks = 0;
     lastHurt = 0;
@@ -196,6 +208,86 @@ float wrap(float degrees) {
     while (degrees > 180.0f) degrees -= 360.0f;
     while (degrees < -180.0f) degrees += 360.0f;
     return degrees;
+}
+
+// Reads memory that may not be valid: a bad address fails instead of crashing the game.
+bool safeRead(std::uintptr_t address, void* out, std::size_t size) {
+    address &= 0x00FFFFFFFFFFFFFFULL;  // Android tags the top byte of heap pointers
+    return memoryFile >= 0 && address > 0x10000 &&
+        pread64(memoryFile, out, size, static_cast<off64_t>(address)) == static_cast<ssize_t>(size);
+}
+
+// The player points at its game mode, whose function table holds known functions.
+void findGameMode(const sdk::Player* player) {
+    using Id = memory::SignatureId;
+    const std::uintptr_t destroy[] = {memory::resolve(Id::GameModeStartDestroyBlock),
+                                      memory::resolve(Id::SurvivalModeStartDestroyBlock)};
+    const std::uintptr_t build[] = {memory::resolve(Id::GameModeStartBuildBlock),
+                                    memory::resolve(Id::SurvivalModeStartBuildBlock)};
+    const auto known = [](std::uintptr_t entry, const std::uintptr_t (&list)[2]) {
+        return entry && (entry == list[0] || entry == list[1]);
+    };
+    const auto base = reinterpret_cast<std::uintptr_t>(player);
+    for (std::ptrdiff_t at = 0x200; at < 0x1400; at += sizeof(void*)) {
+        std::uintptr_t mode = 0, table = 0, entries[7]{};
+        if (!safeRead(base + at, &mode, sizeof mode) || mode % alignof(void*) != 0) continue;
+        if (!safeRead(mode, &table, sizeof table) || !safeRead(table, entries, sizeof entries)) continue;
+        if (!known(entries[2], destroy) || !known(entries[6], build)) continue;
+        gameMode = reinterpret_cast<void*>(mode);
+        gameModeTable = reinterpret_cast<void*>(table);
+        gameModeOffset = at;
+        return;
+    }
+}
+
+struct Choice {
+    int slot = -1;
+    Weapon weapon = Weapon::Hand;
+    int score = 0;
+};
+
+Choice rate(const void* stack, int slot, bool smash) {
+    const auto& items = core::InventoryAccess::get();
+    const auto has = [&](const char* part) { return items.countStack(stack, part) > 0; };
+    int tier = 1;
+    if (has("netherite")) tier = 6;
+    else if (has("diamond")) tier = 5;
+    else if (has("iron")) tier = 4;
+    else if (has("stone") || has("copper")) tier = 3;
+    if (has("mace")) return {slot, Weapon::Mace, smash ? 1000 : 300};
+    if (has("_sword")) return {slot, Weapon::Sword, 500 + tier};
+    if (has("_axe")) return {slot, Weapon::Axe, 400 + tier};
+    return {slot, Weapon::Hand, 0};
+}
+
+// Selects the best weapon on the hotbar and returns what is in the hand afterwards.
+// The selected slot is only changed after it has been checked against the item really held.
+Weapon equip(sdk::Player* player, bool smash, bool& canSwitch) {
+    using namespace sdk::offsets::Inventory;
+    canSwitch = false;
+    const void* held = carriedItem ? carriedItem(player) : nullptr;
+    if (!held) return Weapon::Hand;
+    const Weapon inHand = rate(held, 0, smash).weapon;
+    std::uintptr_t proxy = 0, container = 0, begin = 0;
+    const auto base = reinterpret_cast<std::uintptr_t>(player);
+    if (!safeRead(base + PlayerInventory, &proxy, sizeof proxy) ||
+        !safeRead(proxy + PlayerInventoryContainer, &container, sizeof container) ||
+        !safeRead(container + FillingContainerItems, &begin, sizeof begin) || !begin) return inHand;
+    // Offset of the selected hotbar slot inside the player's inventory.
+    constexpr std::size_t SelectedSlot = 0x10;
+    int selected = -1;
+    if (!safeRead(proxy + SelectedSlot, &selected, sizeof selected) || selected < 0 || selected > 8 ||
+        reinterpret_cast<std::uintptr_t>(held) != begin + selected * ItemStackSize) return inHand;
+    canSwitch = true;
+    Choice best = rate(held, selected, smash);
+    for (int slot = 0; slot < 9; ++slot) {
+        const Choice other = rate(reinterpret_cast<const void*>(begin + slot * ItemStackSize), slot, smash);
+        if (other.score > best.score) best = other;
+    }
+    if (best.slot != selected) {
+        *reinterpret_cast<int*>(proxy + SelectedSlot) = best.slot;
+    }
+    return best.weapon;
 }
 
 // Remembers the player's own game mode, taken from an attack the player made.
@@ -276,7 +368,10 @@ float turnToward(sdk::Player* player, const sdk::Vec3& eye, const sdk::Vec3& poi
 }
 
 PvpBotModule::PvpBotModule()
-    : Module("PvP Bot", "Fights with your character in your own world. Turn it on with the BOT button.") {}
+    : Module("PvP Bot", "Fights with your character in your own world. Turn it on with the sword button.") {
+    masterEnabled = true;
+    enabled = true;
+}
 
 void PvpBotModule::onInit() {
     using Id = memory::SignatureId;
@@ -284,6 +379,8 @@ void PvpBotModule::onInit() {
     isPlayer = reinterpret_cast<IsPlayerFn>(memory::resolve(Id::ActorIsPlayer));
     turnDelta = reinterpret_cast<TurnDeltaFn>(memory::resolve(Id::LocalPlayerApplyTurnDelta));
     attack = reinterpret_cast<AttackFn>(memory::resolve(Id::GameModeAttackInternal));
+    carriedItem = reinterpret_cast<CarriedFn>(memory::resolve(Id::PlayerGetCarriedItem));
+    memoryFile = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
 
     Found found;
     dl_iterate_phdr(visitModule, &found);
@@ -320,15 +417,18 @@ void PvpBotModule::showButton() {
     button.buttonId = ButtonId;
     button.moduleId = MenuId;
     button.displayName = "PvP Bot";
-    button.label = "BOT";
+    button.label = "";
+    button.iconFormat = pl::modmenu::ButtonIconFormat::Png;
+    button.hideLabelWhenIconPresent = true;
+    button.normalBgColor = button.activeBgColor = button.borderColor = 0x00000001;
+    button.widthScale = button.heightScale = 0.9f;
+    button.iconData.assign(std::begin(ButtonNormalPng), std::end(ButtonNormalPng));
+    button.activeIconData.assign(std::begin(ButtonPressedPng), std::end(ButtonPressedPng));
     button.behavior = pl::modmenu::ButtonBehavior::Click;
     button.stylePreset = pl::modmenu::ButtonStylePreset::Accent;
     button.onEvent = [this](std::string_view, pl::modmenu::ButtonEvent event, float) {
         if (event != pl::modmenu::ButtonEvent::Click) return;
-        const bool on = !m_running.load();
-        m_running = on;
-        if (on) show("BOT ON", 0xFF00FF00U);
-        else show("BOT OFF", 0xFFFF5555U);
+        m_running = !m_running.load();
     };
     if (!pl::modmenu::registerButton(button)) {
         __android_log_print(ANDROID_LOG_ERROR, "PvpBot", "button registration failed");
@@ -364,15 +464,11 @@ void PvpBotModule::tick(sdk::Player* player) {
     wantForward = wantJump = false;
     if (!enabled) return;
 
-    static int idle = 0;
     if (!m_running) {
-        // Leave the "BOT OFF" message up for a moment, then clear the screen.
-        if (idle < 60 && ++idle == 60) clearText();
+        show("BOT OFF - press the sword button", 0xFFFF5555U);
         lastHurt = player->hurtTime();
         return;
     }
-    idle = 0;
-
     const sdk::Vec3 eye = player->position();
     if (eye.y < lastY - 0.08f) {
         if (!falling) fallStartY = lastY;
@@ -398,15 +494,13 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     const Level& skill = Levels[std::clamp(m_difficulty.load(), 0, 2)];
-    const int playerRule = m_players;
-    const int type = m_type;
 
     std::vector<Target> near;
     for (void* raw : getActors(level)) {
         if (!raw || raw == player) continue;
         auto* actor = static_cast<sdk::Actor*>(raw);
         const bool human = isPlayer(raw);
-        if (!human && !(m_mobs && actor->hasCategory(MobCategory))) continue;
+        if (!human && !actor->hasCategory(MobCategory)) continue;
         Target target;
         if (!measure(eye, actor, target) || target.distance > SearchRange) continue;
         target.player = human;
@@ -427,84 +521,78 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     const Target* best = nullptr;
     for (const auto& t : near) {
-        if (t.player) {
-            if (playerRule == 0) continue;
-            if (playerRule == 1 && (aggressor.empty() ||
-                static_cast<sdk::Player*>(t.actor)->name() != aggressor)) continue;
-        }
+        // Another player is fought only after hitting you.
+        if (t.player && (aggressor.empty() ||
+            static_cast<sdk::Player*>(t.actor)->name() != aggressor)) continue;
         if (!best || t.distance < best->distance) best = &t;
     }
 
     char line[160];
+    if (gameModeOffset < 0 && ++searchWait >= 20) {
+        searchWait = 0;
+        findGameMode(player);
+    }
     void* const mode = currentGameMode(player);
+    const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
     if (!best) {
         sent[0] = sent[1] = 0.0f;
-        std::snprintf(line, sizeof line, "BOT %s %s: no target%s", TypeNames[type],
-                      DifficultyNames[m_difficulty.load()], mode ? "" : " | hit something once");
+        std::snprintf(line, sizeof line, "BOT ON %s: no target%s", skillName,
+                      mode ? "" : " | hit something once");
         show(line, 0xFF00FF00U);
         return;
     }
 
-    const float missing = turnToward(player, eye, best->aim, skill.turnStep);
-    wantForward = m_follow && best->distance > skill.reach - 0.8f && missing < 30.0f;
+    // What to fight with is decided from what is on the hotbar.
+    const bool smash = falling && fallStartY - eye.y > 1.5f;
+    bool canSwitch = false;
+    const Weapon weapon = equip(player, smash, canSwitch);
 
-    // Sword: jump to land critical hits. Mace: hit on the way down from a height.
+    const float missing = turnToward(player, eye, best->aim, skill.turnStep);
+    wantForward = best->distance > skill.reach - 0.8f && missing < 30.0f;
+
+    // A sword gets jumps for critical hits.
     const bool close = best->distance < skill.reach + 0.5f;
-    if (type == 0 && m_difficulty > 0 && close && cooldown <= 3) wantJump = true;
+    if (weapon == Weapon::Sword && m_difficulty > 0 && close && cooldown <= 3) wantJump = true;
     bool ready = cooldown == 0;
-    if (type == 2 && falling && fallStartY - eye.y > 1.5f) ready = true;
-    const bool waitForCrit = type == 0 && m_difficulty == 2 && !falling && cooldown == 0 && wantJump;
+    if (weapon == Weapon::Mace && smash) ready = true;
+    const bool waitForCrit = wantJump && m_difficulty == 2 && !falling && cooldown == 0 && ++critWait < 12;
 
     if (mode && ready && !waitForCrit && best->distance <= skill.reach && missing < 25.0f) {
         const sdk::Vec3 point = best->aim;
         attack(mode, best->actor, true, &point);
         ++hits;
-        const int extra = type == 1 ? 3 : type == 2 ? 6 : 0;
+        critWait = 0;
+        const int extra = weapon == Weapon::Axe ? 3 : weapon == Weapon::Mace ? 6 : 0;
         cooldown = skill.hitDelay + extra;
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT %s %s: %s %.1f | turn %.0f | hits %d%s", TypeNames[type],
-                  DifficultyNames[m_difficulty.load()], best->player ? "player" : "mob", best->distance,
-                  missing, hits, mode ? "" : " | hit something once");
+    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s%s | turn %.0f | hits %d%s", skillName,
+                  best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
+                  canSwitch ? "" : " (manual)", missing, hits, mode ? "" : " | hit something once");
     show(line, 0xFF00FF00U);
 }
 
 void PvpBotModule::apply(std::string_view key, std::string_view value) {
+    if (key != "difficulty") return;
     const auto first = value.substr(0, value.find(','));
-    const auto pick = [&](const char* const (&names)[3], std::atomic<int>& out) {
-        for (int i = 0; i < 3; ++i) {
-            if (first == names[i]) out = i;
-        }
-    };
-    if (key == "pvpType") pick(TypeNames, m_type);
-    else if (key == "difficulty") pick(DifficultyNames, m_difficulty);
-    else if (key == "attackPlayers") pick(PlayerNames, m_players);
-    else if (key == "attackMobs") m_mobs = first == "true";
-    else if (key == "walkToTarget") m_follow = first == "true";
+    for (int i = 0; i < 3; ++i) {
+        if (first == DifficultyNames[i]) m_difficulty = i;
+    }
 }
 
 bool PvpBotModule::onMenuConfigChanged(std::string_view key, std::string_view value) {
     apply(key, value);
-    return key == "pvpType" || key == "difficulty" || key == "attackPlayers" ||
-           key == "attackMobs" || key == "walkToTarget";
+    return key == "difficulty";
 }
 
 void PvpBotModule::loadConfig(const nlohmann::json& j) {
     Module::loadConfig(j);
-    for (const char* key : {"pvpType", "difficulty", "attackPlayers"}) {
-        if (j.contains(key)) apply(key, j[key].get<std::string>());
-    }
-    if (j.contains("attackMobs")) m_mobs = j["attackMobs"].get<bool>();
-    if (j.contains("walkToTarget")) m_follow = j["walkToTarget"].get<bool>();
+    if (j.contains("difficulty")) apply("difficulty", j["difficulty"].get<std::string>());
 }
 
 // A text with commas becomes a list in the menu: the current choice first, then all choices.
 void PvpBotModule::saveConfig(nlohmann::json& j) {
     Module::saveConfig(j);
-    j["pvpType"] = std::string(TypeNames[m_type.load()]) + ",Sword,Axe,Mace";
     j["difficulty"] = std::string(DifficultyNames[m_difficulty.load()]) + ",Easy,Hard,Impossible";
-    j["attackPlayers"] = std::string(PlayerNames[m_players.load()]) + ",Never,IfHit,Always";
-    j["attackMobs"] = m_mobs.load();
-    j["walkToTarget"] = m_follow.load();
 }
