@@ -4,7 +4,7 @@ on:
     branches: [livereroll]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -18,3 +18,11 @@ jobs:
         with:
           name: LiveReroll
           path: dist/*.levipack
+      - name: Publish the mod as a direct download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete livereroll --yes --cleanup-tag || true
+          gh release create livereroll dist/*.levipack LICENSE NOTICE.md \
+            --target "$GITHUB_SHA" --title "LiveReroll (modified)" \
+            --notes "LiveReroll 1.2.0 by TheRealBatu, modified: the trading button also works for the host with guests."
