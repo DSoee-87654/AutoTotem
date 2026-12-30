@@ -13,3 +13,4 @@ LiveReroll, copyright 2026 TheRealBatu, Apache License 2.0 (see `LICENSE`).
 ## Changes
 
 - `src/game/Hooks.cpp` was modified: the trading button also works for the host while guests are in the world.
+- `src/core/Session.hpp` was modified: a guest's turn no longer drops the host's waiting request.

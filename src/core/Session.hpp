@@ -116,12 +116,15 @@ public:
     }
     [[nodiscard]] std::optional<Request> pop(std::int64_t player, std::uint64_t world, Milliseconds now) {
         std::lock_guard lock(mMutex);
-        while (!mWaiting.empty()) {
-            const Request r = mWaiting.front();
-            mWaiting.pop_front();
-            if (r.player == player && r.world == world && now - r.at <= kMaxAge) return r;
-        }
-        return std::nullopt;
+        // Modified: every player of the world asks here once per tick, so another player's turn
+        // must leave this player's request waiting.
+        std::erase_if(mWaiting, [&](const Request& r) { return r.world != world || now - r.at > kMaxAge; });
+        const auto it = std::find_if(mWaiting.begin(), mWaiting.end(),
+                                     [&](const Request& r) { return r.player == player; });
+        if (it == mWaiting.end()) return std::nullopt;
+        const Request found = *it;
+        mWaiting.erase(it);
+        return found;
     }
     void cancelWindow(std::uint64_t window) {
         std::lock_guard lock(mMutex);

@@ -209,6 +209,7 @@ static void session() {
     CHECK(!q.pop(7, 1, 3001));                     // too old
     q.push(request(2, 0));
     CHECK(!q.pop(8, 1, 5));                        // another player
+    CHECK(q.pop(7, 1, 6).has_value());             // whose turn did not drop the host's request
 
     ReopenGuard g;
     CHECK(!g.consume(55, 0));                      // a normal opening passes
