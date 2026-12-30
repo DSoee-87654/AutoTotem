@@ -172,10 +172,19 @@ bool jumping = false;
 bool wantForward = false;
 bool wantJump = false;
 
-// How much the view turns for one unit of turn input, learned while running.
-float gain[2] = {1.0f, 1.0f};
-float sent[2] = {0.0f, 0.0f};
-sdk::Vec2 lastRotation{};
+// How the view answers to turn input, measured when the bot starts:
+// response[0] is yaw and response[1] pitch, per unit of input x and input y.
+struct Calibration {
+    int axis = 0;
+    int attempt = 0;
+    int wait = 0;
+    bool done = false;
+    sdk::Vec2 before{};
+    float response[2][2]{};
+};
+Calibration calibration;
+std::ptrdiff_t selectedOffset = -1;
+int slotRetry = 0;
 
 void forgetPlayer() {
     gameMode = nullptr;
@@ -185,7 +194,9 @@ void forgetPlayer() {
     aggressor.clear();
     aggressorTicks = 0;
     lastHurt = 0;
-    sent[0] = sent[1] = 0.0f;
+    calibration = {};
+    selectedOffset = -1;
+    slotRetry = 0;
     wantForward = wantJump = false;
 }
 
@@ -273,11 +284,27 @@ Weapon equip(sdk::Player* player, bool smash, bool& canSwitch) {
     if (!safeRead(base + PlayerInventory, &proxy, sizeof proxy) ||
         !safeRead(proxy + PlayerInventoryContainer, &container, sizeof container) ||
         !safeRead(container + FillingContainerItems, &begin, sizeof begin) || !begin) return inHand;
-    // Offset of the selected hotbar slot inside the player's inventory.
-    constexpr std::size_t SelectedSlot = 0x10;
-    int selected = -1;
-    if (!safeRead(proxy + SelectedSlot, &selected, sizeof selected) || selected < 0 || selected > 8 ||
-        reinterpret_cast<std::uintptr_t>(held) != begin + selected * ItemStackSize) return inHand;
+    // Which hotbar slot is in the hand, from where the held item sits in the inventory.
+    const auto offset = reinterpret_cast<std::uintptr_t>(held) - begin;
+    if (offset % ItemStackSize != 0 || offset / ItemStackSize > 8) return inHand;
+    const int selected = static_cast<int>(offset / ItemStackSize);
+    // Find the number that stores the selected slot: change a matching value, see whether the
+    // held item follows, and put it back at once.
+    const std::uintptr_t other = begin + (selected + 1) % 9 * ItemStackSize;
+    if (selectedOffset < 0 && --slotRetry <= 0) {
+        slotRetry = 20;
+        for (std::ptrdiff_t at = 8; at < PlayerInventoryContainer && selectedOffset < 0; at += 4) {
+            int value = -1;
+            if (!safeRead(proxy + at, &value, sizeof value) || value != selected) continue;
+            auto* field = reinterpret_cast<int*>(proxy + at);
+            *field = (selected + 1) % 9;
+            if (reinterpret_cast<std::uintptr_t>(carriedItem(player)) == other) selectedOffset = at;
+            *field = selected;
+        }
+    }
+    int stored = -1;
+    if (selectedOffset < 0 || !safeRead(proxy + selectedOffset, &stored, sizeof stored) ||
+        stored != selected) return inHand;
     canSwitch = true;
     Choice best = rate(held, selected, smash);
     for (int slot = 0; slot < 9; ++slot) {
@@ -285,7 +312,7 @@ Weapon equip(sdk::Player* player, bool smash, bool& canSwitch) {
         if (other.score > best.score) best = other;
     }
     if (best.slot != selected) {
-        *reinterpret_cast<int*>(proxy + SelectedSlot) = best.slot;
+        *reinterpret_cast<int*>(proxy + selectedOffset) = best.slot;
     }
     return best.weapon;
 }
@@ -339,29 +366,57 @@ bool measure(const sdk::Vec3& eye, sdk::Actor* actor, Target& out) {
     return std::isfinite(out.distance);
 }
 
+float wrapDifference(float now, float before) { return wrap(now - before); }
+
+// Tries each input direction once and notes how the view moved. Returns true when finished.
+bool calibrate(sdk::Player* player) {
+    Calibration& c = calibration;
+    if (c.done) return true;
+    // Larger and reversed pushes are tried if the view does not move (very low sensitivity,
+    // or already looking straight up or down).
+    constexpr float Pushes[] = {12.0f, -12.0f, 50.0f, -50.0f, 200.0f, -200.0f};
+    const float push = Pushes[c.attempt];
+    if (c.wait == 0) {
+        c.before = player->rotation();
+        sdk::Vec2 delta{c.axis == 0 ? push : 0.0f, c.axis == 1 ? push : 0.0f};
+        turnDelta(player, &delta);
+        c.wait = 3;
+        return false;
+    }
+    if (--c.wait > 0) return false;
+    const sdk::Vec2 now = player->rotation();  // x = pitch, y = yaw
+    const float yaw = wrapDifference(now.y, c.before.y);
+    const float pitch = now.x - c.before.x;
+    if (std::fabs(yaw) + std::fabs(pitch) < 0.8f) {
+        c.attempt = (c.attempt + 1) % 6;
+        return false;
+    }
+    c.response[0][c.axis] = yaw / push;
+    c.response[1][c.axis] = pitch / push;
+    c.attempt = 0;
+    if (++c.axis < 2) return false;
+    const float det = c.response[0][0] * c.response[1][1] - c.response[0][1] * c.response[1][0];
+    const float size = std::fabs(c.response[0][0] * c.response[1][1]) + std::fabs(c.response[0][1] * c.response[1][0]);
+    if (size > 0.0f && std::fabs(det) > size * 0.3f) c.done = true;
+    else c = {};
+    return c.done;
+}
+
 // Turns toward the point and returns how many degrees are still missing horizontally.
 float turnToward(sdk::Player* player, const sdk::Vec3& eye, const sdk::Vec3& point, float step) {
     constexpr float Degrees = 57.29578f;
     const float dx = point.x - eye.x, dy = point.y - eye.y, dz = point.z - eye.z;
     const float wantYaw = std::atan2(-dx, dz) * Degrees;
     const float wantPitch = -std::atan2(dy, std::sqrt(dx * dx + dz * dz)) * Degrees;
-    const sdk::Vec2 now = player->rotation();  // x = pitch, y = yaw
-    const float moved[2] = {wrap(now.y - lastRotation.y), now.x - lastRotation.x};
-    for (int axis = 0; axis < 2; ++axis) {
-        if (std::fabs(sent[axis]) < 2.0f || std::fabs(moved[axis]) < 0.2f) continue;
-        const float seen = std::clamp(moved[axis] / sent[axis], -10.0f, 10.0f);
-        if (std::fabs(seen) > 0.05f) gain[axis] = gain[axis] * 0.5f + seen * 0.5f;
-        if (std::fabs(gain[axis]) < 0.05f) gain[axis] = seen < 0 ? -0.05f : 0.05f;
-    }
+    const sdk::Vec2 now = player->rotation();
     const float yawError = wrap(wantYaw - now.y);
-    const float error[2] = {yawError, wantPitch - now.x};
-    sdk::Vec2 delta{std::clamp(error[0], -step, step) / gain[0], std::clamp(error[1], -step, step) / gain[1]};
-    delta.x = std::clamp(delta.x, -400.0f, 400.0f);
-    delta.y = std::clamp(delta.y, -400.0f, 400.0f);
-    sent[0] = delta.x;
-    sent[1] = delta.y;
-    lastRotation = now;
-    if (turnDelta) turnDelta(player, &delta);
+    // Only part of what is missing each tick, so the view does not swing past the target.
+    const float yaw = std::clamp(yawError * 0.6f, -step, step);
+    const float pitch = std::clamp((wantPitch - now.x) * 0.6f, -step, step);
+    const auto& m = calibration.response;
+    const float det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    sdk::Vec2 delta{(m[1][1] * yaw - m[0][1] * pitch) / det, (m[0][0] * pitch - m[1][0] * yaw) / det};
+    if (std::isfinite(delta.x) && std::isfinite(delta.y)) turnDelta(player, &delta);
     return std::fabs(yawError);
 }
 
@@ -466,6 +521,7 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     if (!m_running) {
         show("BOT OFF - press the sword button", 0xFFFF5555U);
+        calibration = {};  // measured again at the next start
         lastHurt = player->hurtTime();
         return;
     }
@@ -535,10 +591,14 @@ void PvpBotModule::tick(sdk::Player* player) {
     void* const mode = currentGameMode(player);
     const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
     if (!best) {
-        sent[0] = sent[1] = 0.0f;
         std::snprintf(line, sizeof line, "BOT ON %s: no target%s", skillName,
                       mode ? "" : " | hit something once");
         show(line, 0xFF00FF00U);
+        return;
+    }
+
+    if (!calibrate(player)) {
+        show("BOT ON: learning to turn... do not touch the screen", 0xFF00FF00U);
         return;
     }
 
