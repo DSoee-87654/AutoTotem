@@ -260,6 +260,10 @@ Combo combo = Combo::None;
 int comboTicks = 0;   // time spent in the current step
 int comboPause = 60;  // ticks before the next mace move
 int smashes = 0;
+int flights = 0;       // elytra flights in this mace move
+int damagedBefore = 0;  // to see whether a swing of this dive landed
+int swings = 0;
+constexpr int MaxFlights = 8;
 float comboStartY = 0.0f;
 float previousY = 0.0f;
 int stillTicks = 0;
@@ -360,10 +364,9 @@ Choice slots[9];
 
 // Looks through the hotbar by tapping each slot, then keeps the best weapon in the hand.
 // Returns false while still looking. "weapon" is what the hand holds now.
-bool equip(sdk::Player* player, bool smash, bool mace, Weapon& weapon) {
+bool equip(sdk::Player* player, bool smash, Weapon& weapon) {
     const void* held = carriedItem ? carriedItem(player) : nullptr;
     Choice now = held ? rate(held, -1, smash) : Choice{};
-    if (mace && now.weapon == Weapon::Mace) now.score = 900;
     weapon = now.weapon;
     if (scanSlot < 9) {
         if (scanSlot == 0 && scanWait == 0) maceSlot = windSlot = pearlSlot = elytraSlot = rocketSlot = spearSlot = appleSlot = carrotSlot = -1;
@@ -378,7 +381,13 @@ bool equip(sdk::Player* player, bool smash, bool mace, Weapon& weapon) {
             if (slots[scanSlot].weapon == Weapon::Mace) maceSlot = scanSlot;
             if (has("wind_charge") || has("windCharge")) windSlot = scanSlot;
             if (has("ender_pearl") || has("enderPearl")) pearlSlot = scanSlot;
-            if (has("elytra") || (wearingElytra && has("chestplate"))) elytraSlot = scanSlot;
+            if (has("elytra")) {
+                elytraSlot = scanSlot;
+                wearingElytra = false;
+            } else if (has("chestplate") && elytraSlot < 0) {
+                elytraSlot = scanSlot;
+                wearingElytra = true;
+            }
             if (has("firework") && !has("harge")) rocketSlot = scanSlot;
             if (slots[scanSlot].weapon == Weapon::Spear) spearSlot = scanSlot;
             if (has("apple") || has("Apple")) appleSlot = scanSlot;
@@ -393,8 +402,7 @@ bool equip(sdk::Player* player, bool smash, bool mace, Weapon& weapon) {
     }
     int best = -1, score = now.score;
     for (const auto& slot : slots) {
-        const int value = slot.weapon == Weapon::Mace && smash ? 1000
-                        : slot.weapon == Weapon::Mace && mace ? 900 : slot.score;
+        const int value = slot.weapon == Weapon::Mace && smash ? 1000 : slot.score;
         if (value > score) {
             score = value;
             best = slot.slot;
@@ -794,6 +802,9 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         if (tapAt(UseButton)) {
             wantJump = true;
             smashes = 0;
+            flights = 0;
+            swings = 0;
+            damagedBefore = damaged;
             lunged = false;
             stillTicks = 0;
             nextStep(Combo::PickMace);
@@ -810,29 +821,37 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
             nextStep(Combo::PickSpear);
             break;
         }
-        const bool aimed = (flat < 0.6f || missing < 25.0f) && pitchError(player, eye, target.aim) < 20.0f;
+        const bool aimed = (flat < 1.0f || missing < 30.0f) && pitchError(player, eye, target.aim) < 30.0f;
         const bool dropping = falling && fallStartY - eye.y > 1.5f;
-        if (dropping && aimed && target.distance <= 3.2f && tapAt(AttackButton)) {
+        // Swing again and again on the way down: a fast fall passes the reach in an instant.
+        if (dropping && aimed && target.distance <= 4.0f && holds(player, "mace", "mace") && tapAt(AttackButton)) {
             ++hits;
-            ++smashes;
+            ++swings;
             struck = target.actor;
             struckTicks = 12;
+        }
+        const bool landed = damaged > damagedBefore;
+        const bool down = comboTicks > 15 && stillTicks > 3;
+        if (landed || down) {
+            if (landed) ++smashes;
+            damagedBefore = damaged;
             fallStartY = eye.y;
             nextStep(Combo::Bounce);
-        } else if (comboTicks == 15 && eye.y < comboStartY + 2.0f && smashes == 0) {
+        } else if (comboTicks == 15 && eye.y < comboStartY + 2.0f && flights == 0) {
             endCombo(rest);  // the wind charge did not lift us
-        } else if (comboTicks > 15 && stillTicks > 5) {
-            endCombo(rest);  // landed
         }
         break;
     }
     case Combo::Bounce:
         turnToward(player, eye, target.aim, 180.0f);
-        if (comboTicks >= 9) {
-            // Bounced high after the first smash: pearl straight back to the target.
-            // Impossible flies up with the elytra for a second smash.
-            if (smashes == 1 && difficulty == 2 && elytraSlot >= 0 && rocketSlot >= 0) nextStep(Combo::PickElytra);
-            else nextStep(Combo::Air);
+        if (comboTicks >= 4) {
+            // Straight back up with the elytra, again and again while there are rockets.
+            if (difficulty > 0 && elytraSlot >= 0 && rocketSlot >= 0 && flights < MaxFlights) {
+                ++flights;
+                nextStep(Combo::PickElytra);
+            } else {
+                endCombo(rest);
+            }
         }
         break;
     case Combo::PickSpear:
@@ -851,7 +870,9 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         }
         break;
     case Combo::PickElytra:
-        if (holds(player, "elytra", "elytra")) {
+        if (wearingElytra) {
+            nextStep(Combo::Glide);
+        } else if (holds(player, "elytra", "elytra")) {
             if (tapAt(UseButton)) nextStep(Combo::Wear);
         } else if (comboTicks % 8 == 1) {
             tapAt(slotPoint(elytraSlot));
@@ -879,7 +900,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         const sdk::Vec3 up{eye.x + flatX * near, eye.y + 4.0f, eye.z + flatZ * near};
         turnToward(player, eye, up, 180.0f);
         if (combo == Combo::Climb) {
-            if (comboTicks >= 14) nextStep(Combo::PickChest);
+            if (comboTicks >= (difficulty == 2 ? 12 : 16)) nextStep(Combo::PickChest);
         } else if (holds(player, "firework", "firework")) {
             if (comboTicks >= 2 && player->rotation().x < -55.0f && tapAt(UseButton)) nextStep(Combo::Climb);
         } else if (comboTicks % 8 == 0) {
@@ -1110,14 +1131,12 @@ void PvpBotModule::tick(sdk::Player* player) {
     const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
     const bool smash = falling && fallStartY - eye.y > 3.0f;
     Weapon weapon = Weapon::Hand;
-    // Against mobs the ground weapon is the mace, not the sword.
-    const bool mace = m_difficulty > 0 && best && !best->player;
 
     if (fleePause > 0) --fleePause;
     const int seen = hearts;
     lowTicks = seen >= 1 && seen <= LowHearts ? lowTicks + 1 : 0;
     if (flee == Flee::None && fleePause == 0 && lowTicks > 6 && scanSlot >= 9 && m_difficulty > 0 &&
-        !wearingElytra && calibration.done) {
+        calibration.done) {
         combo = Combo::None;
         startFlee(false);
     }
@@ -1132,7 +1151,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     const int food = hunger;
     hungryTicks = food >= 0 && food <= 7 ? hungryTicks + 1 : 0;
     if (flee == Flee::None && fleePause == 0 && hungryTicks > 6 && carrotSlot >= 0 && scanSlot >= 9 &&
-        m_difficulty > 0 && !wearingElytra && calibration.done) {
+        m_difficulty > 0 && calibration.done) {
         if (food <= 4) {
             // Nearly too hungry to sprint: get away first, then eat.
             combo = Combo::None;
@@ -1167,7 +1186,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     else if (nearTicks > 0) --nearTicks;
     // It ran or pearled away: follow at once. A pearl costs hearts, so not when low.
     if (best && act == Act::None && combo == Combo::None && m_difficulty > 0 && scanSlot >= 9 && calibration.done &&
-        pearlSlot >= 0 && pearlPause == 0 && !wearingElytra && (seen < 0 || seen > 4) &&
+        pearlSlot >= 0 && pearlPause == 0 && (seen < 0 || seen > 4) &&
         std::fabs(best->aim.y - eye.y) < 10.0f &&
         ((nearTicks > 0 && best->distance >= 10.0f) || (m_difficulty == 2 && best->distance >= 16.0f))) {
         nearTicks = 0;
@@ -1190,7 +1209,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         }
     }
 
-    if (combo == Combo::None && !equip(player, smash, mace, weapon)) {
+    if (combo == Combo::None && !equip(player, smash, weapon)) {
         std::snprintf(line, sizeof line, "BOT: checking your hotbar %d/9, do not touch%s", scanSlot + 1,
                       tap::failed() ? " | taps REFUSED" : "");
         show(line, 0xFF00FF00U);
