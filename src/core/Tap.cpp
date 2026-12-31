@@ -37,7 +37,7 @@ bool onGameScreen(JNIEnv* env) {
 
 // Instrumentation may touch the app's own window, but not from the app's main thread,
 // so each tap runs on its own short-lived thread.
-void send(float x, float y) {
+void send(float x, float y, int holdMs) {
     JNIEnv* env = nullptr;
     bool ok = false;
     if (javaVm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
@@ -58,7 +58,7 @@ void send(float x, float y) {
                 ok = instrumentation != nullptr;
                 for (const jint action : {ActionDown, ActionUp}) {
                     if (!ok) break;
-                    if (action == ActionUp) usleep(60000);  // hold like a short finger tap
+                    if (action == ActionUp) usleep(static_cast<useconds_t>(holdMs) * 1000);
                     const jlong now = env->CallStaticLongMethod(clock, uptime);
                     jobject event = env->CallStaticObjectMethod(motion, obtain, down, now, action,
                         static_cast<jfloat>(x), static_cast<jfloat>(y), static_cast<jint>(0));
@@ -97,9 +97,9 @@ void initialize(JavaVM* vm) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
-bool press(float x, float y) {
+bool press(float x, float y, int holdMs) {
     if (!javaVm || working.exchange(true)) return false;
-    std::thread(send, x, y).detach();
+    std::thread(send, x, y, holdMs).detach();
     return true;
 }
 

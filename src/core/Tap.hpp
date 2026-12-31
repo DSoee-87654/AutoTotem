@@ -8,7 +8,8 @@ namespace tap {
 void initialize(JavaVM* vm);
 
 // Screen position in pixels. Returns false while the previous tap is still on its way.
-bool press(float x, float y);
+// holdMs longer than a tap keeps the finger down, as for eating.
+bool press(float x, float y, int holdMs = 60);
 
 bool busy();
 

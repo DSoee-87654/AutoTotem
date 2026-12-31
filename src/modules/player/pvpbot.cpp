@@ -18,6 +18,7 @@
 #include <pl/ModMenu.hpp>
 
 #include <EGL/egl.h>
+#include <GLES3/gl3.h>
 
 #include <algorithm>
 #include <android/log.h>
@@ -192,6 +193,11 @@ struct Point { float x = 0.0f, y = 0.0f; };
 constexpr Point AttackButton{343.0f / 1280.0f, 335.0f / 592.0f};
 constexpr Point FirstSlot{443.0f / 1280.0f, 557.0f / 592.0f};
 constexpr Point LastSlot{793.0f / 1280.0f, 557.0f / 592.0f};
+// The middle of the left half of the first heart, and the distance between hearts.
+constexpr Point FirstHeart{428.0f / 1280.0f, 503.0f / 592.0f};
+constexpr float HeartStep = 17.15f / 1280.0f;
+// Red hearts seen on screen, or -1 when none are there (creative, or a menu).
+std::atomic<int> hearts{-1};
 // The "+" button, which uses the item in the hand (throws a wind charge or a pearl).
 constexpr Point UseButton{867.0f / 1280.0f, 405.0f / 592.0f};
 
@@ -209,6 +215,16 @@ int switchTries = 0;
 int maceSlot = -1, windSlot = -1, pearlSlot = -1;
 // The elytra's slot holds the chestplate while the elytra is worn.
 int elytraSlot = -1, rocketSlot = -1;
+int spearSlot = -1, appleSlot = -1;
+
+// Running away to heal when the hearts are nearly gone.
+enum class Flee { None, Spear, Run, Apple, Eat };
+Flee flee = Flee::None;
+int fleeTicks = 0;
+int fleePause = 0;
+int meals = 0;
+int lowTicks = 0;
+constexpr int LowHearts = 4;
 bool wearingElytra = false;
 bool glideFromGround = false;
 constexpr float SpearReach = 4.3f;
@@ -238,6 +254,9 @@ void forgetPlayer() {
     combo = Combo::None;
     comboPause = 60;
     wearingElytra = false;
+    flee = Flee::None;
+    fleePause = 0;
+    lowTicks = 0;
     wantForward = wantBack = wantJump = false;
 }
 
@@ -283,12 +302,12 @@ Choice rate(const void* stack, int slot, bool smash) {
     return {slot, Weapon::Hand, 0};
 }
 
-bool tapAt(const Point& part) {
+bool tapAt(const Point& part, int holdMs = 60) {
     const float width = static_cast<float>(screenWidth.load());
     const float height = static_cast<float>(screenHeight.load());
     if (width <= 0.0f || height <= 0.0f) return false;
     const Point target{part.x * width + correction.x, part.y * height + correction.y};
-    if (!tap::press(target.x, target.y)) return false;
+    if (!tap::press(target.x, target.y, holdMs)) return false;
     sentTap = target;
     return true;
 }
@@ -311,13 +330,14 @@ Choice slots[9];
 
 // Looks through the hotbar by tapping each slot, then keeps the best weapon in the hand.
 // Returns false while still looking. "weapon" is what the hand holds now.
-bool equip(sdk::Player* player, bool smash, bool spear, Weapon& weapon) {
+bool equip(sdk::Player* player, bool smash, bool spear, bool mace, Weapon& weapon) {
     const void* held = carriedItem ? carriedItem(player) : nullptr;
     Choice now = held ? rate(held, -1, smash) : Choice{};
-    if (spear && now.weapon == Weapon::Spear) now.score = 900;
+    if (spear && now.weapon == Weapon::Spear) now.score = 950;
+    if (mace && now.weapon == Weapon::Mace) now.score = 900;
     weapon = now.weapon;
     if (scanSlot < 9) {
-        if (scanSlot == 0 && scanWait == 0) maceSlot = windSlot = pearlSlot = elytraSlot = rocketSlot = -1;
+        if (scanSlot == 0 && scanWait == 0) maceSlot = windSlot = pearlSlot = elytraSlot = rocketSlot = spearSlot = appleSlot = -1;
         if (scanWait == 0) {
             if (tapAt(slotPoint(scanSlot))) scanWait = 7;
         } else if (--scanWait == 0) {
@@ -330,6 +350,8 @@ bool equip(sdk::Player* player, bool smash, bool spear, Weapon& weapon) {
             if (has("ender_pearl") || has("enderPearl")) pearlSlot = scanSlot;
             if (has("elytra") || (wearingElytra && has("chestplate"))) elytraSlot = scanSlot;
             if (has("firework") && !has("harge")) rocketSlot = scanSlot;
+            if (slots[scanSlot].weapon == Weapon::Spear) spearSlot = scanSlot;
+            if (has("apple") || has("Apple")) appleSlot = scanSlot;
             ++scanSlot;
         }
         return false;
@@ -337,7 +359,8 @@ bool equip(sdk::Player* player, bool smash, bool spear, Weapon& weapon) {
     int best = -1, score = now.score;
     for (const auto& slot : slots) {
         const int value = slot.weapon == Weapon::Mace && smash ? 1000
-                        : slot.weapon == Weapon::Spear && spear ? 900 : slot.score;
+                        : slot.weapon == Weapon::Spear && spear ? 950
+                        : slot.weapon == Weapon::Mace && mace ? 900 : slot.score;
         if (value > score) {
             score = value;
             best = slot.slot;
@@ -458,6 +481,90 @@ float pitchError(const sdk::Player* player, const sdk::Vec3& eye, const sdk::Vec
     const float dx = point.x - eye.x, dy = point.y - eye.y, dz = point.z - eye.z;
     const float want = -std::atan2(dy, std::sqrt(dx * dx + dz * dz)) * 57.29578f;
     return std::fabs(want - const_cast<sdk::Player*>(player)->rotation().x);
+}
+
+void startFlee() {
+    flee = spearSlot >= 0 ? Flee::Spear : Flee::Run;
+    fleeTicks = 0;
+    meals = 0;
+}
+
+void nextFlee(Flee step) {
+    flee = step;
+    fleeTicks = 0;
+}
+
+void endFlee(int pause) {
+    flee = Flee::None;
+    fleePause = pause;
+}
+
+// Runs one tick of running away and eating. "target" may be null when nothing is near.
+void runFlee(sdk::Player* player, const sdk::Vec3& eye, const Target* target) {
+    ++fleeTicks;
+    const float far = target ? target->distance : 100.0f;
+    float missing = 0.0f;
+    if (target && far < 14.0f) {
+        const sdk::Vec3 away{2.0f * eye.x - target->aim.x, eye.y, 2.0f * eye.z - target->aim.z};
+        missing = turnToward(player, eye, away, 180.0f);
+        wantForward = missing < 60.0f;
+    }
+    switch (flee) {
+    case Flee::Spear:
+        if (holds(player, "spear", "spear")) nextFlee(Flee::Run);
+        else if (fleeTicks % 8 == 1) tapAt(slotPoint(spearSlot));
+        else if (fleeTicks > 24) nextFlee(Flee::Run);
+        break;
+    case Flee::Run:
+        // A spear with Lunge throws the player forward with each jab.
+        if (holds(player, "spear", "spear") && missing < 25.0f && fleeTicks % 14 == 2) tapAt(AttackButton);
+        if (far >= 12.0f || fleeTicks > 60) {
+            if (appleSlot >= 0) nextFlee(Flee::Apple);
+            else endFlee(100);
+        }
+        break;
+    case Flee::Apple:
+        if (holds(player, "apple", "Apple")) nextFlee(Flee::Eat);
+        else if (fleeTicks % 8 == 1) tapAt(slotPoint(appleSlot));
+        else if (fleeTicks > 30) endFlee(100);
+        break;
+    case Flee::Eat:
+        if (fleeTicks == 1 && !tapAt(UseButton, 2200)) fleeTicks = 0;
+        if (fleeTicks >= 50) {
+            const int now = hearts;
+            if (now >= 1 && now <= 6 && ++meals < 3) nextFlee(Flee::Apple);
+            else endFlee(200);
+        }
+        break;
+    case Flee::None:
+        break;
+    }
+}
+
+// Counts the red hearts in the picture that is about to be shown.
+void readHearts(int width, int height) {
+    static int frame = 0;
+    if (++frame % 10 != 0) return;
+    const int left = static_cast<int>(FirstHeart.x * width);
+    const int span = static_cast<int>(HeartStep * 9.0f * width) + 1;
+    const int row = height - 1 - static_cast<int>(FirstHeart.y * height);
+    if (left < 0 || row < 0 || span <= 0 || span > 2048 || left + span > width) return;
+    static std::uint8_t pixels[2048 * 4];
+    GLint frameBuffer = 0, packBuffer = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &frameBuffer);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glReadPixels(left, row, span, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(frameBuffer));
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(packBuffer));
+    int red = 0;
+    for (int i = 0; i < 10; ++i) {
+        const int at = std::min(span - 1, static_cast<int>(HeartStep * i * width));
+        const std::uint8_t* c = pixels + at * 4;
+        if (c[0] > 140 && c[1] < 90 && c[2] < 90) ++red;
+    }
+    hearts = red > 0 ? red : -1;
 }
 
 // Runs one tick of the mace move.
@@ -649,6 +756,7 @@ void PvpBotModule::onInit() {
             eglQuerySurface(display, surface, EGL_HEIGHT, &height) && width > height) {
             screenWidth = width;
             screenHeight = height;
+            readHearts(width, height);
         }
     });
     pl::input::registerTouchCallback([](const pl::input::TouchEvent& event) {
@@ -741,6 +849,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         scanSlot = 0;      // and the hotbar is looked through again
         combo = Combo::None;
         comboPause = 60;
+        flee = Flee::None;
         lostTicks = 0;
         scanWait = 0;
         lastHurt = player->hurtTime();
@@ -813,7 +922,26 @@ void PvpBotModule::tick(sdk::Player* player) {
     Weapon weapon = Weapon::Hand;
     // The spear reaches further than the sword, for a target that is a bit away.
     const bool spear = m_difficulty > 0 && best && best->distance > skill.reach + 0.3f && best->distance < SpearReach;
-    if (combo == Combo::None && !equip(player, smash, spear, weapon)) {
+    // Against mobs the ground weapon is the mace, not the sword.
+    const bool mace = m_difficulty > 0 && best && !best->player;
+
+    if (fleePause > 0) --fleePause;
+    const int seen = hearts;
+    lowTicks = seen >= 1 && seen <= LowHearts ? lowTicks + 1 : 0;
+    if (flee == Flee::None && fleePause == 0 && lowTicks > 6 && scanSlot >= 9 && m_difficulty > 0 &&
+        !wearingElytra && calibration.done) {
+        combo = Combo::None;
+        startFlee();
+    }
+    if (flee != Flee::None) {
+        runFlee(player, eye, best);
+        constexpr const char* Steps[] = {"", "spear", "running", "apple", "eating"};
+        std::snprintf(line, sizeof line, "BOT HEAL: %s | hearts %d", Steps[static_cast<int>(flee)], seen);
+        show(line, 0xFFFFFF00U);
+        return;
+    }
+
+    if (combo == Combo::None && !equip(player, smash, spear, mace, weapon)) {
         std::snprintf(line, sizeof line, "BOT: checking your hotbar %d/9, do not touch%s", scanSlot + 1,
                       tap::failed() ? " | taps REFUSED" : "");
         show(line, 0xFF00FF00U);
@@ -870,7 +998,7 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     // A sword gets jumps for critical hits.
     const bool close = best->distance < skill.reach + 0.5f;
-    if (weapon == Weapon::Sword && m_difficulty > 0 && close && cooldown <= 3) wantJump = true;
+    if ((weapon == Weapon::Sword || weapon == Weapon::Mace) && m_difficulty > 0 && close && cooldown <= 3) wantJump = true;
     bool ready = cooldown == 0;
     if (weapon == Weapon::Mace && smash) ready = true;
     const bool waitForCrit = wantJump && m_difficulty == 2 && !falling && cooldown == 0 && ++critWait < 12;
@@ -886,9 +1014,9 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s | taps %d real %d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s | hp %d | taps %d real %d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
-                  hits, damaged, tap::failed() ? " | taps REFUSED" : "");
+                  seen, hits, damaged, tap::failed() ? " | taps REFUSED" : "");
     show(line, 0xFF00FF00U);
 }
 
