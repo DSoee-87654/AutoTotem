@@ -208,7 +208,7 @@ int switchTries = 0;
 int maceSlot = -1, windSlot = -1, pearlSlot = -1;
 
 // The mace move: wind charge under the feet, smash on the way down, pearl back down.
-enum class Combo { None, PickWind, LookDown, Jump, PickMace, Air, Bounce, PickPearl, Throw };
+enum class Combo { None, PickWind, Retreat, LookDown, Jump, PickMace, Air, Bounce, PickPearl, Throw };
 Combo combo = Combo::None;
 int comboTicks = 0;   // time spent in the current step
 int comboPause = 60;  // ticks before the next mace move
@@ -457,28 +457,42 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
     }
     switch (combo) {
     case Combo::PickWind:
-        if (holds(player, "wind_charge", "windCharge")) nextStep(Combo::LookDown);
+        if (holds(player, "wind_charge", "windCharge")) nextStep(Combo::Retreat);
         else if (comboTicks % 8 == 1) tapAt(slotPoint(windSlot));
         break;
+    case Combo::Retreat: {
+        // Run away from the target first, so it cannot knock us off the move.
+        if (flat >= 4.5f || comboTicks > 30) {
+            nextStep(Combo::LookDown);
+            break;
+        }
+        const sdk::Vec3 away{eye.x - flatX, eye.y, eye.z - flatZ};
+        wantForward = turnToward(player, eye, away, 180.0f) < 60.0f;
+        break;
+    }
     case Combo::LookDown: {
-        const float yaw = player->rotation().y / 57.29578f;
-        const sdk::Vec3 below{eye.x - std::sin(yaw) * 0.2f, eye.y - 4.0f, eye.z + std::cos(yaw) * 0.2f};
+        // Down, but already facing the target again.
+        const float near = flat > 0.01f ? 0.2f / flat : 0.0f;
+        const sdk::Vec3 below{eye.x + flatX * near, eye.y - 4.0f, eye.z + flatZ * near};
         turnToward(player, eye, below, 180.0f);
-        if (player->rotation().x > 75.0f) {
+        if (player->rotation().x > 78.0f) {
             comboStartY = eye.y;
             nextStep(Combo::Jump);
         }
         break;
     }
     case Combo::Jump:
-        wantJump = comboTicks <= 2;
-        if (comboTicks >= 3 && tapAt(UseButton)) {
+        // Jump and "+" in the same tick, which throws the player highest.
+        wantJump = comboTicks <= 3;
+        if (tapAt(UseButton)) {
+            wantJump = true;
             smashes = 0;
             stillTicks = 0;
             nextStep(Combo::PickMace);
         }
         break;
     case Combo::PickMace:
+        wantJump = comboTicks <= 2;
         if (comboTicks >= 2 && tapAt(slotPoint(maceSlot))) nextStep(Combo::Air);
         break;
     case Combo::Air: {
@@ -748,12 +762,12 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     // Start the mace move when close, standing, and both the mace and wind charges are there.
     if (combo == Combo::None && comboPause == 0 && m_difficulty > 0 && maceSlot >= 0 && windSlot >= 0 &&
-        stillTicks > 2 && best->distance < 4.0f) {
+        stillTicks > 2 && best->distance < 6.0f) {
         nextStep(Combo::PickWind);
     }
     if (combo != Combo::None) {
         runCombo(player, eye, *best, m_difficulty);
-        constexpr const char* Steps[] = {"", "wind charge", "look down", "jump", "mace", "in the air",
+        constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "pearl", "throw"};
         std::snprintf(line, sizeof line, "BOT MACE: %s | smash %d | taps %d real %d",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged);
