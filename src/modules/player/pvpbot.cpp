@@ -5,7 +5,7 @@
 #include "pvpbot_images.hpp"
 
 #include "core/InventoryAccess.hpp"
-#include "core/KeyPress.hpp"
+#include "core/Tap.hpp"
 
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/events/EventBus.hpp>
@@ -14,6 +14,7 @@
 #include <bedrocktools/sdk/world/Actor.hpp>
 #include <bedrocktools/sdk/offsets/Inventory.hpp>
 
+#include <pl/Input.hpp>
 #include <pl/ModMenu.hpp>
 
 #include <algorithm>
@@ -24,7 +25,6 @@
 #include <cstdio>
 #include <cstring>
 #include <elf.h>
-#include <fcntl.h>
 #include <iterator>
 #include <link.h>
 #include <span>
@@ -126,15 +126,12 @@ struct ServerTick {
 using GetActorsFn = std::vector<void*> (*)(const sdk::Level*);
 using IsPlayerFn = bool (*)(void*);
 using TurnDeltaFn = void (*)(sdk::Player*, sdk::Vec2*);
-using AttackFn = bool (*)(void*, void*, bool, const void*);
 
 GetActorsFn getActors = nullptr;
 IsPlayerFn isPlayer = nullptr;
 TurnDeltaFn turnDelta = nullptr;
-AttackFn attack = nullptr;
 using CarriedFn = const void* (*)(const void*);
 CarriedFn carriedItem = nullptr;
-int memoryFile = -1;
 
 constexpr const char* ButtonId = "pvpbot.button";
 constexpr const char* MenuId = "pvpbot.bedrocktools.PvP Bot";
@@ -153,9 +150,6 @@ constexpr Level Levels[] = {{22, 9.0f, 2.6f}, {12, 28.0f, 3.1f}, {10, 180.0f, 3.
 constexpr float SearchRange = 16.0f;
 
 // Game thread state.
-void* gameMode = nullptr;
-void* gameModeTable = nullptr;
-std::ptrdiff_t gameModeOffset = -1;
 const void* lastPlayer = nullptr;
 const void* lastLevel = nullptr;
 std::string aggressor;
@@ -163,7 +157,6 @@ int aggressorTicks = 0;
 int lastHurt = 0;
 int cooldown = 0;
 int hits = 0;
-int searchWait = 20;
 int critWait = 0;
 float lastY = 0.0f;
 float fallStartY = 0.0f;
@@ -185,35 +178,37 @@ struct Calibration {
 };
 Calibration calibration;
 int keyWait = 0;
-int keysSent = 0;
-// The arguments of an attack made by the player's own hand, repeated for the bot's attacks.
-struct HitShape {
-    bool known = false;
-    bool flag = false;
-    int form = 0;  // 0: a plain value, 1: a position, 2: some other object
-    std::uintptr_t value = 0;
-    alignas(16) unsigned char object[64]{};
-};
-HitShape hitShape;
-bool ownAttack = false;
-const void* struck = nullptr;  // last target hit, only ever compared with live actors
+const void* struck = nullptr;  // last target tapped at, only ever compared with live actors
 int struckTicks = 0;
 int damaged = 0;
 
+// Screen positions learned from the player's own taps. Written by the touch thread
+// (the raw values) and read by the game thread.
+struct Point { float x = 0.0f, y = 0.0f; };
+std::atomic<float> userX{0}, userY{0}, echoX{0}, echoY{0};
+std::atomic<int> userTaps{0}, echoTaps{0};
+Point attackButton, firstSlot, lastSlot;
+int learned = 0;      // 0 attack button, 1 first slot, 2 last slot, 3 done
+int seenTaps = 0;
+int seenEchoes = 0;
+int tapPause = 0;
+Point sentTap;
+Point correction;     // difference between where a tap is sent and where the game reports it
+int scanSlot = 0;     // 9 when every hotbar slot has been looked at
+int scanWait = 0;
+int switchTries = 0;
+
 void forgetPlayer() {
-    gameMode = nullptr;
-    gameModeTable = nullptr;
-    gameModeOffset = -1;
-    searchWait = 20;
     aggressor.clear();
     aggressorTicks = 0;
     lastHurt = 0;
     calibration = {};
     keyWait = 0;
-    keysSent = 0;
-    hitShape = {};
     struck = nullptr;
     struckTicks = 0;
+    scanSlot = 0;
+    scanWait = 0;
+    switchTries = 0;
     wantForward = wantJump = false;
 }
 
@@ -238,36 +233,6 @@ float wrap(float degrees) {
     return degrees;
 }
 
-// Reads memory that may not be valid: a bad address fails instead of crashing the game.
-bool safeRead(std::uintptr_t address, void* out, std::size_t size) {
-    address &= 0x00FFFFFFFFFFFFFFULL;  // Android tags the top byte of heap pointers
-    return memoryFile >= 0 && address > 0x10000 &&
-        pread64(memoryFile, out, size, static_cast<off64_t>(address)) == static_cast<ssize_t>(size);
-}
-
-// The player points at its game mode, whose function table holds known functions.
-void findGameMode(const sdk::Player* player) {
-    using Id = memory::SignatureId;
-    const std::uintptr_t destroy[] = {memory::resolve(Id::GameModeStartDestroyBlock),
-                                      memory::resolve(Id::SurvivalModeStartDestroyBlock)};
-    const std::uintptr_t build[] = {memory::resolve(Id::GameModeStartBuildBlock),
-                                    memory::resolve(Id::SurvivalModeStartBuildBlock)};
-    const auto known = [](std::uintptr_t entry, const std::uintptr_t (&list)[2]) {
-        return entry && (entry == list[0] || entry == list[1]);
-    };
-    const auto base = reinterpret_cast<std::uintptr_t>(player);
-    for (std::ptrdiff_t at = 0x8; at < 0x2000; at += sizeof(void*)) {
-        std::uintptr_t mode = 0, table = 0, entries[7]{};
-        if (!safeRead(base + at, &mode, sizeof mode) || mode % alignof(void*) != 0) continue;
-        if (!safeRead(mode, &table, sizeof table) || !safeRead(table, entries, sizeof entries)) continue;
-        if (!known(entries[2], destroy) || !known(entries[6], build)) continue;
-        gameMode = reinterpret_cast<void*>(mode);
-        gameModeTable = reinterpret_cast<void*>(table);
-        gameModeOffset = at;
-        return;
-    }
-}
-
 struct Choice {
     int slot = -1;
     Weapon weapon = Weapon::Hand;
@@ -288,65 +253,80 @@ Choice rate(const void* stack, int slot, bool smash) {
     return {slot, Weapon::Hand, 0};
 }
 
-// Where the player's inventory keeps its items.
-bool inventory(const sdk::Player* player, std::uintptr_t& begin) {
-    using namespace sdk::offsets::Inventory;
-    std::uintptr_t proxy = 0, container = 0;
-    const auto base = reinterpret_cast<std::uintptr_t>(player);
-    return safeRead(base + PlayerInventory, &proxy, sizeof proxy) &&
-        safeRead(proxy + PlayerInventoryContainer, &container, sizeof container) &&
-        safeRead(container + FillingContainerItems, &begin, sizeof begin) && begin;
+bool tapAt(const Point& point) {
+    const Point target{point.x + correction.x, point.y + correction.y};
+    if (!tap::press(target.x, target.y)) return false;
+    sentTap = target;
+    return true;
 }
 
-// If the hotbar holds a better weapon than the hand, presses that slot's number key.
-// Returns the weapon in the hand now.
-Weapon equip(sdk::Player* player, bool smash) {
-    using namespace sdk::offsets::Inventory;
-    constexpr int FirstNumberKey = 8;  // Android's key code for "1"
+Point slotPoint(int slot) {
+    const float part = static_cast<float>(slot) / 8.0f;
+    return {firstSlot.x + (lastSlot.x - firstSlot.x) * part, firstSlot.y + (lastSlot.y - firstSlot.y) * part};
+}
+
+// Keeps what the touch thread saw up to date: the learned positions and the correction.
+void readTouches(bool m_listening) {
+    if (tapPause > 0) --tapPause;
+    const int echoes = echoTaps.load();
+    if (echoes != seenEchoes) {
+        seenEchoes = echoes;
+        const Point off{sentTap.x - echoX.load(), sentTap.y - echoY.load()};
+        if (std::fabs(off.x) < 250.0f && std::fabs(off.y) < 250.0f) correction = off;
+    }
+    const int taps = userTaps.load();
+    if (taps == seenTaps) return;
+    seenTaps = taps;
+    if (!m_listening || learned >= 3 || tapPause > 0) return;
+    const Point at{userX.load(), userY.load()};
+    if (learned == 0) attackButton = at;
+    else if (learned == 1) firstSlot = at;
+    else lastSlot = at;
+    ++learned;
+    tapPause = 12;
+    // The two slots must lie on one row, far apart.
+    if (learned == 3 && (lastSlot.x - firstSlot.x < 100.0f || std::fabs(lastSlot.y - firstSlot.y) > 80.0f)) {
+        learned = 1;
+    }
+}
+
+Choice slots[9];
+
+// Looks through the hotbar by tapping each slot, then keeps the best weapon in the hand.
+// Returns false while still looking. "weapon" is what the hand holds now.
+bool equip(sdk::Player* player, bool smash, Weapon& weapon) {
     const void* held = carriedItem ? carriedItem(player) : nullptr;
-    std::uintptr_t begin = 0;
-    if (!held) return Weapon::Hand;
-    const Choice now = rate(held, -1, smash);
-    if (keyWait > 0) --keyWait;
-    if (!inventory(player, begin)) return now.weapon;
-    Choice best = now;
-    for (int slot = 0; slot < 9; ++slot) {
-        const Choice other = rate(reinterpret_cast<const void*>(begin + slot * ItemStackSize), slot, smash);
-        if (other.score > best.score) best = other;
+    const Choice now = held ? rate(held, -1, smash) : Choice{};
+    weapon = now.weapon;
+    if (scanSlot < 9) {
+        if (scanWait == 0) {
+            if (tapAt(slotPoint(scanSlot))) scanWait = 7;
+        } else if (--scanWait == 0) {
+            slots[scanSlot] = rate(carriedItem(player), scanSlot, false);
+            ++scanSlot;
+        }
+        return false;
     }
-    if (best.slot >= 0 && keyWait == 0 && keypress::press(FirstNumberKey + best.slot)) {
-        keyWait = 8;  // give the hand time to change before pressing again
-        ++keysSent;
-    }
-    return now.weapon;
-}
-
-// Remembers the player's own game mode, taken from an attack the player made.
-void captureGameMode(const sdk::Player* player, void* mode) {
-    if (!player || !mode || mode == gameMode) return;
-    gameMode = mode;
-    gameModeTable = *static_cast<void**>(mode);
-    gameModeOffset = -1;
-    // The player object points at its game mode. Reading it from there later stays correct when the
-    // game replaces the object, for example after a game mode change.
-    const auto* bytes = reinterpret_cast<const std::byte*>(player);
-    for (std::ptrdiff_t at = 0x200; at < 0x1000; at += sizeof(void*)) {
-        void* value = nullptr;
-        std::memcpy(&value, bytes + at, sizeof value);
-        if (value == mode) {
-            gameModeOffset = at;
-            break;
+    int best = -1, score = now.score;
+    for (const auto& slot : slots) {
+        const int value = slot.weapon == Weapon::Mace && smash ? 1000 : slot.score;
+        if (value > score) {
+            score = value;
+            best = slot.slot;
         }
     }
-}
-
-void* currentGameMode(const sdk::Player* player) {
-    if (gameModeOffset >= 0) {
-        void* value = nullptr;
-        std::memcpy(&value, reinterpret_cast<const std::byte*>(player) + gameModeOffset, sizeof value);
-        return value;
+    if (keyWait > 0) --keyWait;
+    if (best < 0) {
+        switchTries = 0;
+    } else if (keyWait == 0 && tapAt(slotPoint(best))) {
+        keyWait = 10;
+        // The weapon is not where it was: look through the hotbar again.
+        if (++switchTries > 3) {
+            switchTries = 0;
+            scanSlot = 0;
+        }
     }
-    return gameMode && *static_cast<void**>(gameMode) == gameModeTable ? gameMode : nullptr;
+    return true;
 }
 
 struct Target {
@@ -437,10 +417,7 @@ void PvpBotModule::onInit() {
     getActors = reinterpret_cast<GetActorsFn>(memory::resolve(Id::LevelGetRuntimeActorList));
     isPlayer = reinterpret_cast<IsPlayerFn>(memory::resolve(Id::ActorIsPlayer));
     turnDelta = reinterpret_cast<TurnDeltaFn>(memory::resolve(Id::LocalPlayerApplyTurnDelta));
-    attack = reinterpret_cast<AttackFn>(memory::resolve(Id::GameModeAttackInternal));
     carriedItem = reinterpret_cast<CarriedFn>(memory::resolve(Id::PlayerGetCarriedItem));
-    memoryFile = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
-
     Found found;
     dl_iterate_phdr(visitModule, &found);
     if (found.named && found.id == BuildId) {
@@ -449,25 +426,19 @@ void PvpBotModule::onInit() {
     }
     __android_log_print(ANDROID_LOG_INFO, "PvpBot", "server slots %d", tickSlotsHooked);
 
-    events::bus().subscribe<events::AttackEvent>([](auto& event) {
-        if (ownAttack) return;
-        const auto* player = static_cast<const sdk::Player*>(lastPlayer);
-        captureGameMode(player, event.gameMode);
-        if (!player || !event.target) return;
-        hitShape.flag = event.argument2 != nullptr;
-        hitShape.value = reinterpret_cast<std::uintptr_t>(event.argument3);
-        hitShape.form = 0;
-        float point[3];
-        if (safeRead(hitShape.value, point, sizeof point)) {
-            const sdk::Vec3 at = event.target->position();
-            const bool position = std::fabs(point[0] - at.x) < 6.0f && std::fabs(point[1] - at.y) < 6.0f &&
-                std::fabs(point[2] - at.z) < 6.0f;
-            hitShape.form = position ? 1 : 2;
-            if (!position && !safeRead(hitShape.value, hitShape.object, sizeof hitShape.object)) {
-                hitShape.form = 0;
-            }
+    pl::input::registerTouchCallback([](const pl::input::TouchEvent& event) {
+        const int action = event.action & 0xFF;
+        if (action != 0 && action != 5) return false;  // only a finger going down
+        if (tap::busy()) {  // our own tap coming back
+            echoX = event.x;
+            echoY = event.y;
+            ++echoTaps;
+        } else {
+            userX = event.x;
+            userY = event.y;
+            ++userTaps;
         }
-        hitShape.known = true;
+        return false;
     });
     events::bus().subscribe<events::LocalPlayerPreTickEvent>([this](auto& event) { preTick(event.player); });
     events::bus().subscribe<events::LocalPlayerTickEvent>([this](auto& event) { tick(event.player); });
@@ -479,6 +450,7 @@ void PvpBotModule::onEnable() {
 
 void PvpBotModule::onDisable() {
     m_running = false;
+    learned = 0;  // switching the mod off and on asks for the buttons again
     pl::modmenu::unregisterButton(ButtonId);
     clearText();
 }
@@ -539,10 +511,14 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     wantForward = wantJump = false;
     if (!enabled) return;
+    readTouches(m_running);
 
     if (!m_running) {
         show("BOT OFF - press the sword button", 0xFFFF5555U);
         calibration = {};  // measured again at the next start
+        scanSlot = 0;      // and the hotbar is looked through again
+        tapPause = 10;     // the tap on the bot button itself is not one to learn
+        scanWait = 0;
         lastHurt = player->hurtTime();
         return;
     }
@@ -565,7 +541,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         show("BOT: works only in YOUR world", 0xFFFF5555U);
         return;
     }
-    if (!level || !getActors || !isPlayer || !turnDelta || !attack) {
+    if (!level || !getActors || !isPlayer || !turnDelta || !carriedItem) {
         show("BOT: game version not supported", 0xFFFF5555U);
         return;
     }
@@ -605,15 +581,24 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     char line[160];
-    if (gameModeOffset < 0 && ++searchWait >= 20) {
-        searchWait = 0;
-        findGameMode(player);
-    }
-    void* const mode = currentGameMode(player);
     const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
+    if (learned < 3) {
+        constexpr const char* Ask[] = {"TAP your ATTACK button", "TAP hotbar box 1 (far left)",
+                                       "TAP hotbar box 9 (last one before ...)"};
+        std::snprintf(line, sizeof line, "BOT setup %d/3: %s", learned + 1, Ask[learned]);
+        show(line, 0xFFFFFF00U);
+        return;
+    }
+    const bool smash = falling && fallStartY - eye.y > 1.5f;
+    Weapon weapon = Weapon::Hand;
+    if (!equip(player, smash, weapon)) {
+        std::snprintf(line, sizeof line, "BOT: checking your hotbar %d/9, do not touch%s", scanSlot + 1,
+                      tap::failed() ? " | taps REFUSED" : "");
+        show(line, 0xFF00FF00U);
+        return;
+    }
     if (!best) {
-        std::snprintf(line, sizeof line, "BOT ON %s: no target%s", skillName,
-                      hitShape.known ? "" : " | hit a mob once yourself");
+        std::snprintf(line, sizeof line, "BOT ON %s: no target", skillName);
         show(line, 0xFF00FF00U);
         return;
     }
@@ -622,10 +607,6 @@ void PvpBotModule::tick(sdk::Player* player) {
         show("BOT ON: learning to turn... do not touch the screen", 0xFF00FF00U);
         return;
     }
-
-    // What to fight with is decided from what is on the hotbar.
-    const bool smash = falling && fallStartY - eye.y > 1.5f;
-    const Weapon weapon = equip(player, smash);
 
     // Count the hits the game really registered.
     if (struckTicks > 0 && --struckTicks >= 0) {
@@ -648,14 +629,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     if (weapon == Weapon::Mace && smash) ready = true;
     const bool waitForCrit = wantJump && m_difficulty == 2 && !falling && cooldown == 0 && ++critWait < 12;
 
-    if (mode && hitShape.known && ready && !waitForCrit && best->distance <= skill.reach && missing < 25.0f) {
-        const sdk::Vec3 point = best->aim;
-        const void* argument = reinterpret_cast<const void*>(hitShape.value);
-        if (hitShape.form == 1) argument = &point;
-        else if (hitShape.form == 2) argument = hitShape.object;
-        ownAttack = true;
-        attack(mode, best->actor, hitShape.flag, argument);
-        ownAttack = false;
+    if (ready && !waitForCrit && best->distance <= skill.reach && missing < 15.0f && tapAt(attackButton)) {
         ++hits;
         struck = best->actor;
         struckTicks = 9;
@@ -665,10 +639,9 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s | keys %d%s | hits %d real %d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s | taps %d real %d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
-                  keysSent, keypress::failed() ? " (refused)" : "", hits, damaged,
-                  hitShape.known ? "" : " | HIT THE MOB ONCE YOURSELF");
+                  hits, damaged, tap::failed() ? " | taps REFUSED" : "");
     show(line, 0xFF00FF00U);
 }
 

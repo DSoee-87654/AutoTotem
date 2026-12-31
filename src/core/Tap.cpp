@@ -1,0 +1,110 @@
+#include "Tap.hpp"
+
+#include <android/log.h>
+#include <atomic>
+#include <initializer_list>
+#include <thread>
+#include <unistd.h>
+
+namespace tap {
+namespace {
+
+JavaVM* javaVm = nullptr;
+// The launcher's input class, which knows whether the game screen is in front.
+jclass launcherInput = nullptr;
+jmethodID hudOpen = nullptr;
+jmethodID menuOpen = nullptr;
+jmethodID pauseOpen = nullptr;
+std::atomic_bool working{false};
+std::atomic_bool refused{false};
+
+constexpr jint ActionDown = 0;
+constexpr jint ActionUp = 1;
+constexpr jint Touchscreen = 0x00001002;
+
+// Never tap while a menu, chat or inventory is open: the tap would press something there.
+bool onGameScreen(JNIEnv* env) {
+    if (!launcherInput) return true;
+    const bool hud = env->CallStaticBooleanMethod(launcherInput, hudOpen);
+    const bool menu = env->CallStaticBooleanMethod(launcherInput, menuOpen);
+    const bool pause = env->CallStaticBooleanMethod(launcherInput, pauseOpen);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return true;
+    }
+    return hud && !menu && !pause;
+}
+
+// Instrumentation may touch the app's own window, but not from the app's main thread,
+// so each tap runs on its own short-lived thread.
+void send(float x, float y) {
+    JNIEnv* env = nullptr;
+    bool ok = false;
+    if (javaVm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+        if (!onGameScreen(env)) {
+            ok = true;
+        } else {
+            jclass clock = env->FindClass("android/os/SystemClock");
+            jclass motion = env->FindClass("android/view/MotionEvent");
+            jclass type = env->FindClass("android/app/Instrumentation");
+            jmethodID uptime = clock ? env->GetStaticMethodID(clock, "uptimeMillis", "()J") : nullptr;
+            jmethodID obtain = motion ? env->GetStaticMethodID(motion, "obtain", "(JJIFFI)Landroid/view/MotionEvent;") : nullptr;
+            jmethodID source = motion ? env->GetMethodID(motion, "setSource", "(I)V") : nullptr;
+            jmethodID create = type ? env->GetMethodID(type, "<init>", "()V") : nullptr;
+            jmethodID sync = type ? env->GetMethodID(type, "sendPointerSync", "(Landroid/view/MotionEvent;)V") : nullptr;
+            if (uptime && obtain && source && create && sync && !env->ExceptionCheck()) {
+                jobject instrumentation = env->NewObject(type, create);
+                const jlong down = env->CallStaticLongMethod(clock, uptime);
+                ok = instrumentation != nullptr;
+                for (const jint action : {ActionDown, ActionUp}) {
+                    if (!ok) break;
+                    if (action == ActionUp) usleep(60000);  // hold like a short finger tap
+                    const jlong now = env->CallStaticLongMethod(clock, uptime);
+                    jobject event = env->CallStaticObjectMethod(motion, obtain, down, now, action,
+                        static_cast<jfloat>(x), static_cast<jfloat>(y), static_cast<jint>(0));
+                    if (!event || env->ExceptionCheck()) {
+                        ok = false;
+                        break;
+                    }
+                    env->CallVoidMethod(event, source, Touchscreen);
+                    env->CallVoidMethod(instrumentation, sync, event);
+                    ok = !env->ExceptionCheck();
+                }
+            }
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        javaVm->DetachCurrentThread();
+    }
+    refused = !ok;
+    if (!ok) __android_log_print(ANDROID_LOG_INFO, "PvpBot", "tap was not sent");
+    working = false;
+}
+
+}
+
+// Called while the mod loads, on a thread that can see the launcher's classes.
+void initialize(JavaVM* vm) {
+    javaVm = vm;
+    JNIEnv* env = nullptr;
+    if (!vm || vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) return;
+    jclass found = env->FindClass("org/levimc/launcher/preloader/PreloaderInput");
+    if (found) {
+        hudOpen = env->GetStaticMethodID(found, "isHudScreenOpen", "()Z");
+        menuOpen = hudOpen ? env->GetStaticMethodID(found, "isShowingMenu", "()Z") : nullptr;
+        pauseOpen = menuOpen ? env->GetStaticMethodID(found, "isPauseMenuOpen", "()Z") : nullptr;
+        if (pauseOpen) launcherInput = static_cast<jclass>(env->NewGlobalRef(found));
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+bool press(float x, float y) {
+    if (!javaVm || working.exchange(true)) return false;
+    std::thread(send, x, y).detach();
+    return true;
+}
+
+bool busy() { return working; }
+
+bool failed() { return refused; }
+
+}
