@@ -183,8 +183,9 @@ struct Calibration {
     float response[2][2]{};
 };
 Calibration calibration;
-std::ptrdiff_t selectedOffset = -1;
-int slotRetry = 0;
+bool slotChecked = false;
+bool switched = false;
+int slotState = 0;  // why the slot cannot be changed: 0 fine, 1 unreadable, 2 does not match
 
 void forgetPlayer() {
     gameMode = nullptr;
@@ -195,8 +196,7 @@ void forgetPlayer() {
     aggressorTicks = 0;
     lastHurt = 0;
     calibration = {};
-    selectedOffset = -1;
-    slotRetry = 0;
+    slotChecked = false;
     wantForward = wantJump = false;
 }
 
@@ -239,7 +239,7 @@ void findGameMode(const sdk::Player* player) {
         return entry && (entry == list[0] || entry == list[1]);
     };
     const auto base = reinterpret_cast<std::uintptr_t>(player);
-    for (std::ptrdiff_t at = 0x200; at < 0x1400; at += sizeof(void*)) {
+    for (std::ptrdiff_t at = 0x8; at < 0x2000; at += sizeof(void*)) {
         std::uintptr_t mode = 0, table = 0, entries[7]{};
         if (!safeRead(base + at, &mode, sizeof mode) || mode % alignof(void*) != 0) continue;
         if (!safeRead(mode, &table, sizeof table) || !safeRead(table, entries, sizeof entries)) continue;
@@ -284,27 +284,28 @@ Weapon equip(sdk::Player* player, bool smash, bool& canSwitch) {
     if (!safeRead(base + PlayerInventory, &proxy, sizeof proxy) ||
         !safeRead(proxy + PlayerInventoryContainer, &container, sizeof container) ||
         !safeRead(container + FillingContainerItems, &begin, sizeof begin) || !begin) return inHand;
-    // Which hotbar slot is in the hand, from where the held item sits in the inventory.
-    const auto offset = reinterpret_cast<std::uintptr_t>(held) - begin;
-    if (offset % ItemStackSize != 0 || offset / ItemStackSize > 8) return inHand;
-    const int selected = static_cast<int>(offset / ItemStackSize);
-    // Find the number that stores the selected slot: change a matching value, see whether the
-    // held item follows, and put it back at once.
-    const std::uintptr_t other = begin + (selected + 1) % 9 * ItemStackSize;
-    if (selectedOffset < 0 && --slotRetry <= 0) {
-        slotRetry = 20;
-        for (std::ptrdiff_t at = 8; at < PlayerInventoryContainer && selectedOffset < 0; at += 4) {
-            int value = -1;
-            if (!safeRead(proxy + at, &value, sizeof value) || value != selected) continue;
-            auto* field = reinterpret_cast<int*>(proxy + at);
-            *field = (selected + 1) % 9;
-            if (reinterpret_cast<std::uintptr_t>(carriedItem(player)) == other) selectedOffset = at;
-            *field = selected;
-        }
+    // PlayerInventory keeps the selected hotbar slot at 0x10 and the selected container at 0xB0.
+    // The held item may be a copy, so it is compared by content and not by address.
+    constexpr std::size_t SelectedSlot = 0x10;
+    constexpr std::size_t SelectedContainer = 0xB0;
+    constexpr std::size_t StackItem = 0x8;  // the item type inside an item stack
+    int selected = -1;
+    std::uint8_t containerId = 0xFF;
+    std::uintptr_t heldItem = 0, slotItem = 0;
+    if (!safeRead(proxy + SelectedSlot, &selected, sizeof selected) || selected < 0 || selected > 8 ||
+        !safeRead(proxy + SelectedContainer, &containerId, sizeof containerId) || containerId != 0 ||
+        !safeRead(reinterpret_cast<std::uintptr_t>(held) + StackItem, &heldItem, sizeof heldItem) ||
+        !safeRead(begin + selected * ItemStackSize + StackItem, &slotItem, sizeof slotItem)) {
+        slotState = 1;
+        return inHand;
     }
-    int stored = -1;
-    if (selectedOffset < 0 || !safeRead(proxy + selectedOffset, &stored, sizeof stored) ||
-        stored != selected) return inHand;
+    if (heldItem == slotItem) slotChecked = true;
+    // Until the held item has matched once, the offset is not trusted and nothing is written.
+    if (!slotChecked) {
+        slotState = 2;
+        return inHand;
+    }
+    slotState = 0;
     canSwitch = true;
     Choice best = rate(held, selected, smash);
     for (int slot = 0; slot < 9; ++slot) {
@@ -312,7 +313,8 @@ Weapon equip(sdk::Player* player, bool smash, bool& canSwitch) {
         if (other.score > best.score) best = other;
     }
     if (best.slot != selected) {
-        *reinterpret_cast<int*>(proxy + selectedOffset) = best.slot;
+        *reinterpret_cast<int*>(proxy + SelectedSlot) = best.slot;
+        switched = true;
     }
     return best.weapon;
 }
@@ -605,7 +607,9 @@ void PvpBotModule::tick(sdk::Player* player) {
     // What to fight with is decided from what is on the hotbar.
     const bool smash = falling && fallStartY - eye.y > 1.5f;
     bool canSwitch = false;
+    switched = false;
     const Weapon weapon = equip(player, smash, canSwitch);
+    if (switched) cooldown = std::max(cooldown, 2);  // let the new item reach the hand
 
     const float missing = turnToward(player, eye, best->aim, skill.turnStep);
     wantForward = best->distance > skill.reach - 0.8f && missing < 30.0f;
@@ -629,7 +633,7 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s%s | turn %.0f | hits %d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
-                  canSwitch ? "" : " (manual)", missing, hits, mode ? "" : " | hit something once");
+                  canSwitch ? "" : slotState == 1 ? " (manual 1)" : " (manual 2)", missing, hits, mode ? "" : " | hit something once");
     show(line, 0xFF00FF00U);
 }
 
