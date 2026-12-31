@@ -1,3 +1,4 @@
+#include "core/KeyPress.hpp"
 #include "Runtime.hpp"
 #include "GameHooks.hpp"
 #include "config/ConfigManager.hpp"
@@ -128,6 +129,7 @@ void Runtime::minecraftLoaded() {
 bool Runtime::load(pl::mod::ModContext& context) {
     mModId = context.id();
     launcher::initializeOverlayBridge(context.javaVm());
+    keypress::initialize(context.javaVm());
     mResourceDirectory = context.resourceDir();
     bedrocktools::config::ConfigManager::get().setConfigPath((context.configDir() / "config.json").string());
     if (!launcherContext()) return true;

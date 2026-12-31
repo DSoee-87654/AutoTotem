@@ -5,6 +5,7 @@
 #include "pvpbot_images.hpp"
 
 #include "core/InventoryAccess.hpp"
+#include "core/KeyPress.hpp"
 
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/events/EventBus.hpp>
@@ -183,15 +184,8 @@ struct Calibration {
     float response[2][2]{};
 };
 Calibration calibration;
-bool switched = false;
-int slotState = 0;  // why the slot cannot be changed: 0 fine, 1 unreadable, 3 held item not found, 4 no field
-int slotOffset = -1;
-// Numbers inside PlayerInventory that have so far always pointed at the item in the hand.
-constexpr std::size_t SlotFields = 0x200 / sizeof(int);
-bool slotField[SlotFields];
-bool slotFieldsReady = false;
-unsigned slotsSeen = 0;
-
+int keyWait = 0;
+int keysSent = 0;
 // The arguments of an attack made by the player's own hand, repeated for the bot's attacks.
 struct HitShape {
     bool known = false;
@@ -215,9 +209,8 @@ void forgetPlayer() {
     aggressorTicks = 0;
     lastHurt = 0;
     calibration = {};
-    slotOffset = -1;
-    slotFieldsReady = false;
-    slotsSeen = 0;
+    keyWait = 0;
+    keysSent = 0;
     hitShape = {};
     struck = nullptr;
     struckTicks = 0;
@@ -296,92 +289,36 @@ Choice rate(const void* stack, int slot, bool smash) {
 }
 
 // Where the player's inventory keeps its items.
-bool inventory(const sdk::Player* player, std::uintptr_t& proxy, std::uintptr_t& begin) {
+bool inventory(const sdk::Player* player, std::uintptr_t& begin) {
     using namespace sdk::offsets::Inventory;
-    std::uintptr_t container = 0;
+    std::uintptr_t proxy = 0, container = 0;
     const auto base = reinterpret_cast<std::uintptr_t>(player);
     return safeRead(base + PlayerInventory, &proxy, sizeof proxy) &&
         safeRead(proxy + PlayerInventoryContainer, &container, sizeof container) &&
         safeRead(container + FillingContainerItems, &begin, sizeof begin) && begin;
 }
 
-// Learns which number holds the selected hotbar slot by watching the hand change.
-void learnSlot(const sdk::Player* player) {
+// If the hotbar holds a better weapon than the hand, presses that slot's number key.
+// Returns the weapon in the hand now.
+Weapon equip(sdk::Player* player, bool smash) {
     using namespace sdk::offsets::Inventory;
-    if (slotOffset >= 0) return;
-    constexpr std::size_t StackItem = 0x8;  // the item type inside an item stack
+    constexpr int FirstNumberKey = 8;  // Android's key code for "1"
     const void* held = carriedItem ? carriedItem(player) : nullptr;
-    std::uintptr_t proxy = 0, begin = 0, heldItem = 0;
-    if (!held || !inventory(player, proxy, begin) ||
-        !safeRead(reinterpret_cast<std::uintptr_t>(held) + StackItem, &heldItem, sizeof heldItem)) {
-        slotState = 1;
-        return;
-    }
-    unsigned matching = 0;  // hotbar slots holding the same kind of item as the hand
-    for (int slot = 0; slot < 9; ++slot) {
-        std::uintptr_t item = 0;
-        if (safeRead(begin + slot * ItemStackSize + StackItem, &item, sizeof item) && item == heldItem) {
-            matching |= 1U << slot;
-        }
-    }
-    if (!matching) {
-        slotState = 3;
-        return;
-    }
-    if (!slotFieldsReady) {
-        std::fill(std::begin(slotField), std::end(slotField), true);
-        slotFieldsReady = true;
-        slotsSeen = 0;
-    }
-    int only = -1, left = 0;
-    for (std::size_t i = 2; i < SlotFields; ++i) {  // the first 8 bytes are a function table
-        if (!slotField[i]) continue;
-        int value = -1;
-        if (!safeRead(proxy + i * sizeof(int), &value, sizeof value) || value < 0 || value > 8 ||
-            !(matching & (1U << value))) {
-            slotField[i] = false;
-            continue;
-        }
-        only = static_cast<int>(i);
-        ++left;
-    }
-    if ((matching & (matching - 1)) == 0) slotsSeen |= matching;  // the slot is certain
-    slotState = 2;
-    if (!left) {
-        slotState = 4;
-        slotFieldsReady = false;  // try again from the start
-        return;
-    }
-    // Two different slots must have been seen, so an unrelated number cannot pass by chance.
-    if (left == 1 && (slotsSeen & (slotsSeen - 1))) {
-        slotOffset = only * static_cast<int>(sizeof(int));
-        slotState = 0;
-    }
-}
-
-// Selects the best weapon on the hotbar and returns what is in the hand afterwards.
-// The selected slot is only changed after it has been checked against the item really held.
-Weapon equip(sdk::Player* player, bool smash, bool& canSwitch) {
-    using namespace sdk::offsets::Inventory;
-    canSwitch = false;
-    const void* held = carriedItem ? carriedItem(player) : nullptr;
+    std::uintptr_t begin = 0;
     if (!held) return Weapon::Hand;
-    const Weapon inHand = rate(held, 0, smash).weapon;
-    std::uintptr_t proxy = 0, begin = 0;
-    int selected = -1;
-    if (slotOffset < 0 || !inventory(player, proxy, begin) ||
-        !safeRead(proxy + slotOffset, &selected, sizeof selected) || selected < 0 || selected > 8) return inHand;
-    canSwitch = true;
-    Choice best = rate(reinterpret_cast<const void*>(begin + selected * ItemStackSize), selected, smash);
+    const Choice now = rate(held, -1, smash);
+    if (keyWait > 0) --keyWait;
+    if (!inventory(player, begin)) return now.weapon;
+    Choice best = now;
     for (int slot = 0; slot < 9; ++slot) {
         const Choice other = rate(reinterpret_cast<const void*>(begin + slot * ItemStackSize), slot, smash);
         if (other.score > best.score) best = other;
     }
-    if (best.slot != selected) {
-        *reinterpret_cast<int*>(proxy + slotOffset) = best.slot;
-        switched = true;
+    if (best.slot >= 0 && keyWait == 0 && keypress::press(FirstNumberKey + best.slot)) {
+        keyWait = 8;  // give the hand time to change before pressing again
+        ++keysSent;
     }
-    return best.weapon;
+    return now.weapon;
 }
 
 // Remembers the player's own game mode, taken from an attack the player made.
@@ -602,7 +539,6 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     wantForward = wantJump = false;
     if (!enabled) return;
-    if (ownWorld()) learnSlot(player);
 
     if (!m_running) {
         show("BOT OFF - press the sword button", 0xFFFF5555U);
@@ -689,10 +625,7 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     // What to fight with is decided from what is on the hotbar.
     const bool smash = falling && fallStartY - eye.y > 1.5f;
-    bool canSwitch = false;
-    switched = false;
-    const Weapon weapon = equip(player, smash, canSwitch);
-    if (switched) cooldown = std::max(cooldown, 2);  // let the new item reach the hand
+    const Weapon weapon = equip(player, smash);
 
     // Count the hits the game really registered.
     if (struckTicks > 0 && --struckTicks >= 0) {
@@ -732,12 +665,10 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s%s | hits %d real %d | %s%d%d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s | keys %d%s | hits %d real %d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
-                  canSwitch ? "" : slotState == 1 ? " (slot 1)" : slotState == 3 ? " (slot 3)" :
-                      slotState == 4 ? " (slot 4)" : " (change slots)",
-                  hits, damaged, hitShape.known ? "k" : "", hitShape.flag ? 1 : 0, hitShape.form,
-                  hitShape.known ? "" : " HIT THE MOB ONCE YOURSELF");
+                  keysSent, keypress::failed() ? " (refused)" : "", hits, damaged,
+                  hitShape.known ? "" : " | HIT THE MOB ONCE YOURSELF");
     show(line, 0xFF00FF00U);
 }
 
