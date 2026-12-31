@@ -198,6 +198,10 @@ constexpr Point FirstHeart{428.0f / 1280.0f, 503.0f / 592.0f};
 constexpr float HeartStep = 17.15f / 1280.0f;
 // Red hearts seen on screen, or -1 when none are there (creative, or a menu).
 std::atomic<int> hearts{-1};
+// The hunger bar: the first drumstick from the left, and how many of the ten are not empty.
+constexpr Point FirstFood{692.5f / 1280.0f, 502.0f / 592.0f};
+constexpr float FoodStep = 17.4f / 1280.0f;
+std::atomic<int> hunger{-1};
 // The "+" button, which uses the item in the hand (throws a wind charge or a pearl).
 constexpr Point UseButton{867.0f / 1280.0f, 405.0f / 592.0f};
 
@@ -215,7 +219,11 @@ int switchTries = 0;
 int maceSlot = -1, windSlot = -1, pearlSlot = -1;
 // The elytra's slot holds the chestplate while the elytra is worn.
 int elytraSlot = -1, rocketSlot = -1;
-int spearSlot = -1, appleSlot = -1;
+int spearSlot = -1, appleSlot = -1, carrotSlot = -1;
+bool forHunger = false;  // why we are running: hunger, or lost hearts
+bool lunged = false;
+int hungryTicks = 0;
+int nearTicks = 0;  // the target was close a moment ago
 
 // Running away to heal when the hearts are nearly gone.
 enum class Flee { None, Spear, Run, Apple, Eat };
@@ -228,8 +236,8 @@ constexpr int LowHearts = 4;
 
 // Everything that is not a plain hit: shooting, throwing, the spear rush and cobwebs.
 int bowSlot = -1, crossbowSlot = -1, tridentSlot = -1, webSlot = -1;
-enum class Act { None, Bow, Crossbow, Trident, Rush, Pearl, Web };
-constexpr const char* ActNames[] = {"", "bow", "crossbow", "trident", "spear rush", "pearl", "cobweb"};
+enum class Act { None, Bow, Crossbow, Trident, Pearl, Web };
+constexpr const char* ActNames[] = {"", "bow", "crossbow", "trident", "pearl", "cobweb"};
 Act act = Act::None;
 int actStep = 0;
 int actTicks = 0;
@@ -244,10 +252,9 @@ int strafeTicks = 0;
 int resetTicks = 0;  // short stop after a hit, so the next sprint hit knocks back again
 bool wearingElytra = false;
 bool glideFromGround = false;
-constexpr float SpearReach = 4.3f;
 
 // The mace move: wind charge under the feet, smash on the way down, pearl back down.
-enum class Combo { None, PickWind, Retreat, LookDown, Jump, PickMace, Air, Bounce, PickPearl, Throw,
+enum class Combo { None, PickWind, Retreat, LookDown, Jump, PickMace, Air, Bounce, PickSpear, Lunge,
                    PickElytra, Wear, Glide, Rocket, Climb, PickChest, Unwear };
 Combo combo = Combo::None;
 int comboTicks = 0;   // time spent in the current step
@@ -318,7 +325,7 @@ Choice rate(const void* stack, int slot, bool smash) {
     else if (has("diamond")) tier = 5;
     else if (has("iron")) tier = 4;
     else if (has("stone") || has("copper")) tier = 3;
-    if (has("spear")) return {slot, Weapon::Spear, 200};  // only picked for far targets
+    if (has("spear")) return {slot, Weapon::Spear, 0};  // for escaping and lunging, never for fighting
     if (has("mace")) return {slot, Weapon::Mace, smash ? 1000 : 300};
     if (has("_sword")) return {slot, Weapon::Sword, 500 + tier};
     if (has("_axe")) return {slot, Weapon::Axe, 400 + tier};
@@ -353,14 +360,13 @@ Choice slots[9];
 
 // Looks through the hotbar by tapping each slot, then keeps the best weapon in the hand.
 // Returns false while still looking. "weapon" is what the hand holds now.
-bool equip(sdk::Player* player, bool smash, bool spear, bool mace, Weapon& weapon) {
+bool equip(sdk::Player* player, bool smash, bool mace, Weapon& weapon) {
     const void* held = carriedItem ? carriedItem(player) : nullptr;
     Choice now = held ? rate(held, -1, smash) : Choice{};
-    if (spear && now.weapon == Weapon::Spear) now.score = 950;
     if (mace && now.weapon == Weapon::Mace) now.score = 900;
     weapon = now.weapon;
     if (scanSlot < 9) {
-        if (scanSlot == 0 && scanWait == 0) maceSlot = windSlot = pearlSlot = elytraSlot = rocketSlot = spearSlot = appleSlot = -1;
+        if (scanSlot == 0 && scanWait == 0) maceSlot = windSlot = pearlSlot = elytraSlot = rocketSlot = spearSlot = appleSlot = carrotSlot = -1;
         if (scanSlot == 0 && scanWait == 0) bowSlot = crossbowSlot = tridentSlot = webSlot = -1;
         if (scanWait == 0) {
             if (tapAt(slotPoint(scanSlot))) scanWait = 7;
@@ -376,6 +382,7 @@ bool equip(sdk::Player* player, bool smash, bool spear, bool mace, Weapon& weapo
             if (has("firework") && !has("harge")) rocketSlot = scanSlot;
             if (slots[scanSlot].weapon == Weapon::Spear) spearSlot = scanSlot;
             if (has("apple") || has("Apple")) appleSlot = scanSlot;
+            if ((has("carrot") || has("Carrot")) && !has("tick") && !has("Stick")) carrotSlot = scanSlot;
             if (has("crossbow")) crossbowSlot = scanSlot;
             else if (has("bow") && !has("bowl")) bowSlot = scanSlot;
             if (has("trident")) tridentSlot = scanSlot;
@@ -387,7 +394,6 @@ bool equip(sdk::Player* player, bool smash, bool spear, bool mace, Weapon& weapo
     int best = -1, score = now.score;
     for (const auto& slot : slots) {
         const int value = slot.weapon == Weapon::Mace && smash ? 1000
-                        : slot.weapon == Weapon::Spear && spear ? 950
                         : slot.weapon == Weapon::Mace && mace ? 900 : slot.score;
         if (value > score) {
             score = value;
@@ -511,8 +517,14 @@ float pitchError(const sdk::Player* player, const sdk::Vec3& eye, const sdk::Vec
     return std::fabs(want - const_cast<sdk::Player*>(player)->rotation().x);
 }
 
-void startFlee() {
-    flee = spearSlot >= 0 ? Flee::Spear : Flee::Run;
+// Golden carrot for hunger, golden apple for hearts; either one if the other is missing.
+bool eatsCarrot() { return carrotSlot >= 0 && (forHunger || appleSlot < 0); }
+int foodSlot() { return eatsCarrot() ? carrotSlot : appleSlot; }
+
+void startFlee(bool hungry) {
+    forHunger = hungry;
+    // A lunge costs hunger, so a hungry player just runs.
+    flee = spearSlot >= 0 && !hungry ? Flee::Spear : Flee::Run;
     fleeTicks = 0;
     meals = 0;
 }
@@ -547,20 +559,22 @@ void runFlee(sdk::Player* player, const sdk::Vec3& eye, const Target* target) {
         // A spear with Lunge throws the player forward with each jab.
         if (holds(player, "spear", "spear") && missing < 25.0f && fleeTicks % 14 == 2) tapAt(AttackButton);
         if (far >= 12.0f || fleeTicks > 60) {
-            if (appleSlot >= 0) nextFlee(Flee::Apple);
+            if (foodSlot() >= 0) nextFlee(Flee::Apple);
             else endFlee(100);
         }
         break;
     case Flee::Apple:
-        if (holds(player, "apple", "Apple")) nextFlee(Flee::Eat);
-        else if (fleeTicks % 8 == 1) tapAt(slotPoint(appleSlot));
+        if (eatsCarrot() ? holds(player, "carrot", "Carrot") : holds(player, "apple", "Apple")) nextFlee(Flee::Eat);
+        else if (fleeTicks % 8 == 1) tapAt(slotPoint(foodSlot()));
         else if (fleeTicks > 30) endFlee(100);
         break;
     case Flee::Eat:
         if (fleeTicks == 1 && !tapAt(UseButton, 2200)) fleeTicks = 0;
         if (fleeTicks >= 50) {
             const int now = hearts;
-            if (now >= 1 && now <= 6 && ++meals < 3) nextFlee(Flee::Apple);
+            const int food = hunger;
+            const bool more = forHunger ? food >= 0 && food <= 8 : now >= 1 && now <= 6;
+            if (more && ++meals < 4) nextFlee(Flee::Apple);
             else endFlee(200);
         }
         break;
@@ -584,6 +598,12 @@ void readHearts(int width, int height) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     glReadPixels(left, row, span, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    static std::uint8_t food[2048 * 4];
+    const int foodLeft = static_cast<int>(FirstFood.x * width);
+    const int foodSpan = static_cast<int>(FoodStep * 9.0f * width) + 1;
+    const int foodRow = height - 1 - static_cast<int>(FirstFood.y * height);
+    const bool haveFood = foodRow >= 0 && foodSpan > 0 && foodSpan <= 2048 && foodLeft + foodSpan <= width;
+    if (haveFood) glReadPixels(foodLeft, foodRow, foodSpan, 1, GL_RGBA, GL_UNSIGNED_BYTE, food);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(frameBuffer));
     glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(packBuffer));
     int red = 0;
@@ -593,6 +613,13 @@ void readHearts(int width, int height) {
         if (c[0] > 140 && c[1] < 90 && c[2] < 90) ++red;
     }
     hearts = red > 0 ? red : -1;
+    int full = 0;
+    for (int i = 0; haveFood && i < 10; ++i) {
+        const int at = std::min(foodSpan - 1, static_cast<int>(FoodStep * i * width));
+        const std::uint8_t* c = food + at * 4;
+        if (c[0] > 100 && c[0] > c[1] + 25) ++full;
+    }
+    hunger = red > 0 && haveFood ? full : -1;  // only trusted while the hearts are there
 }
 
 // Where to look so that something thrown at "speed" blocks a tick lands on the target.
@@ -619,7 +646,6 @@ int actSlot() {
     case Act::Bow: return bowSlot;
     case Act::Crossbow: return crossbowSlot;
     case Act::Trident: return tridentSlot;
-    case Act::Rush: return spearSlot;
     case Act::Pearl: return pearlSlot;
     case Act::Web: return webSlot;
     default: return -1;
@@ -631,7 +657,6 @@ bool holdsForAct(sdk::Player* player) {
     case Act::Bow: return holds(player, "bow", "bow") && !holds(player, "crossbow", "crossbow");
     case Act::Crossbow: return holds(player, "crossbow", "crossbow");
     case Act::Trident: return holds(player, "trident", "trident");
-    case Act::Rush: return holds(player, "spear", "spear");
     case Act::Pearl: return holds(player, "ender_pearl", "enderPearl");
     case Act::Web: return holds(player, "web", "web");
     default: return false;
@@ -652,7 +677,7 @@ void runAct(sdk::Player* player, const sdk::Vec3& eye, const Target& target, int
             actStep = 1;
             actTicks = 0;
         } else if (actTicks > 24) {
-            int* const gone[] = {nullptr, &bowSlot, &crossbowSlot, &tridentSlot, &spearSlot, &pearlSlot, &webSlot};
+            int* const gone[] = {nullptr, &bowSlot, &crossbowSlot, &tridentSlot, &pearlSlot, &webSlot};
             *gone[static_cast<int>(act)] = -1;
             endAct(rest);
         } else if (actTicks % 8 == 1) {
@@ -687,21 +712,10 @@ void runAct(sdk::Player* player, const sdk::Vec3& eye, const Target& target, int
         }
         break;
     }
-    case Act::Rush: {
-        // Holding use lowers the spear: the faster the run, the harder it hits.
-        const float missing = turnToward(player, eye, target.aim, 180.0f);
-        wantForward = missing < 45.0f;
-        if (actStep == 1) {
-            if (missing < 20.0f && tapAt(UseButton, 1800)) next();
-        } else if (target.distance < 2.0f || actTicks > 38) {
-            endAct(rest);
-        }
-        break;
-    }
     case Act::Pearl: {
         const float missing = turnToward(player, eye, leadAim(eye, target, 1.5f, 0.03f), 180.0f);
         if (actStep == 1 && missing < 8.0f && actTicks > 3 && tapAt(UseButton)) {
-            pearlPause = 200;
+            pearlPause = 60;
             endAct(rest);
         }
         break;
@@ -730,8 +744,6 @@ Act chooseAct(const sdk::Vec3& eye, const Target& target, int difficulty) {
     if (d >= 9.0f && crossbowSlot >= 0) return Act::Crossbow;
     if (d >= 9.0f && bowSlot >= 0) return Act::Bow;
     if (d >= 9.0f && tridentSlot >= 0) return Act::Trident;
-    if (d >= 6.0f && d <= 14.0f && spearSlot >= 0) return Act::Rush;
-    if (d >= 16.0f && pearlSlot >= 0 && pearlPause == 0 && difficulty == 2) return Act::Pearl;
     return Act::None;
 }
 
@@ -782,6 +794,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         if (tapAt(UseButton)) {
             wantJump = true;
             smashes = 0;
+            lunged = false;
             stillTicks = 0;
             nextStep(Combo::PickMace);
         }
@@ -793,6 +806,10 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
     case Combo::Air: {
         const float missing = turnToward(player, eye, target.aim, 180.0f);
         wantForward = flat > 1.8f;
+        if (spearSlot >= 0 && !lunged && flat > 5.0f && eye.y - target.aim.y > 5.0f) {
+            nextStep(Combo::PickSpear);
+            break;
+        }
         const bool aimed = (flat < 0.6f || missing < 25.0f) && pitchError(player, eye, target.aim) < 20.0f;
         const bool dropping = falling && fallStartY - eye.y > 1.5f;
         if (dropping && aimed && target.distance <= 3.2f && tapAt(AttackButton)) {
@@ -815,25 +832,24 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
             // Bounced high after the first smash: pearl straight back to the target.
             // Impossible flies up with the elytra for a second smash.
             if (smashes == 1 && difficulty == 2 && elytraSlot >= 0 && rocketSlot >= 0) nextStep(Combo::PickElytra);
-            else if (smashes == 1 && pearlSlot >= 0 && eye.y - target.aim.y > 5.0f) nextStep(Combo::PickPearl);
             else nextStep(Combo::Air);
         }
         break;
-    case Combo::PickPearl:
+    case Combo::PickSpear:
         turnToward(player, eye, target.aim, 180.0f);
-        if (holds(player, "ender_pearl", "enderPearl")) nextStep(Combo::Throw);
-        else if (comboTicks % 8 == 1) tapAt(slotPoint(pearlSlot));
-        else if (comboTicks > 24) nextStep(Combo::Air);
+        if (holds(player, "spear", "spear")) nextStep(Combo::Lunge);
+        else if (comboTicks % 8 == 1) tapAt(slotPoint(spearSlot));
+        else if (comboTicks > 20) nextStep(Combo::PickMace);
         break;
-    case Combo::Throw: {
-        const float missing = turnToward(player, eye, target.aim, 180.0f);
-        if ((flat < 0.6f || missing < 12.0f) && pitchError(player, eye, target.aim) < 12.0f && tapAt(UseButton)) {
-            endCombo(30);  // the sword comes back out, and the next mace move follows soon
-        } else if (comboTicks > 20) {
-            nextStep(Combo::Air);
+    case Combo::Lunge:
+        // One jab with Lunge carries the player over to the target, then the mace comes out.
+        if (turnToward(player, eye, target.aim, 180.0f) < 20.0f && tapAt(AttackButton)) {
+            lunged = true;
+            nextStep(Combo::PickMace);
+        } else if (comboTicks > 10) {
+            nextStep(Combo::PickMace);
         }
         break;
-    }
     case Combo::PickElytra:
         if (holds(player, "elytra", "elytra")) {
             if (tapAt(UseButton)) nextStep(Combo::Wear);
@@ -1078,7 +1094,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         }
         if (closest) {
             aggressor = static_cast<sdk::Player*>(closest->actor)->name();
-            aggressorTicks = 20 * 15;
+            aggressorTicks = 20 * 30;
         }
     }
 
@@ -1094,8 +1110,6 @@ void PvpBotModule::tick(sdk::Player* player) {
     const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
     const bool smash = falling && fallStartY - eye.y > 3.0f;
     Weapon weapon = Weapon::Hand;
-    // The spear reaches further than the sword, for a target that is a bit away.
-    const bool spear = m_difficulty > 0 && best && best->distance > skill.reach + 0.3f && best->distance < SpearReach;
     // Against mobs the ground weapon is the mace, not the sword.
     const bool mace = m_difficulty > 0 && best && !best->player;
 
@@ -1105,20 +1119,34 @@ void PvpBotModule::tick(sdk::Player* player) {
     if (flee == Flee::None && fleePause == 0 && lowTicks > 6 && scanSlot >= 9 && m_difficulty > 0 &&
         !wearingElytra && calibration.done) {
         combo = Combo::None;
-        startFlee();
+        startFlee(false);
     }
     // Nothing close and some hearts missing: eat before the next fight.
     if (flee == Flee::None && act == Act::None && combo == Combo::None && fleePause == 0 && scanSlot >= 9 &&
         appleSlot >= 0 && m_difficulty > 0 && seen >= 1 && seen <= 6 && (!best || best->distance > 12.0f)) {
+        forHunger = false;
         flee = Flee::Apple;
         fleeTicks = 0;
         meals = 0;
     }
+    const int food = hunger;
+    hungryTicks = food >= 0 && food <= 7 ? hungryTicks + 1 : 0;
+    if (flee == Flee::None && fleePause == 0 && hungryTicks > 6 && carrotSlot >= 0 && scanSlot >= 9 &&
+        m_difficulty > 0 && !wearingElytra && calibration.done) {
+        if (food <= 4) {
+            // Nearly too hungry to sprint: get away first, then eat.
+            combo = Combo::None;
+            startFlee(true);
+        } else if (combo == Combo::None && act == Act::None && (!best || best->distance > 12.0f)) {
+            startFlee(true);
+            flee = Flee::Apple;
+        }
+    }
     if (flee != Flee::None) {
         act = Act::None;
         runFlee(player, eye, best);
-        constexpr const char* Steps[] = {"", "spear", "running", "apple", "eating"};
-        std::snprintf(line, sizeof line, "BOT HEAL: %s | hearts %d", Steps[static_cast<int>(flee)], seen);
+        constexpr const char* Steps[] = {"", "spear", "running", "take food", "eating"};
+        std::snprintf(line, sizeof line, "BOT EAT: %s | hp %d | food %d", Steps[static_cast<int>(flee)], seen, food);
         show(line, 0xFFFFFF00U);
         return;
     }
@@ -1135,6 +1163,16 @@ void PvpBotModule::tick(sdk::Player* player) {
     movingActor = best ? best->actor : nullptr;
     if (best) movingAt = best->aim;
 
+    if (best && best->distance < 8.0f) nearTicks = 100;
+    else if (nearTicks > 0) --nearTicks;
+    // It ran or pearled away: follow at once. A pearl costs hearts, so not when low.
+    if (best && act == Act::None && combo == Combo::None && m_difficulty > 0 && scanSlot >= 9 && calibration.done &&
+        pearlSlot >= 0 && pearlPause == 0 && !wearingElytra && (seen < 0 || seen > 4) &&
+        std::fabs(best->aim.y - eye.y) < 10.0f &&
+        ((nearTicks > 0 && best->distance >= 10.0f) || (m_difficulty == 2 && best->distance >= 16.0f))) {
+        nearTicks = 0;
+        startAct(Act::Pearl);
+    }
     if (best && act == Act::None && combo == Combo::None && actPause == 0 && m_difficulty > 0 &&
         scanSlot >= 9 && calibration.done) {
         const Act next = chooseAct(eye, *best, m_difficulty);
@@ -1152,7 +1190,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         }
     }
 
-    if (combo == Combo::None && !equip(player, smash, spear, mace, weapon)) {
+    if (combo == Combo::None && !equip(player, smash, mace, weapon)) {
         std::snprintf(line, sizeof line, "BOT: checking your hotbar %d/9, do not touch%s", scanSlot + 1,
                       tap::failed() ? " | taps REFUSED" : "");
         show(line, 0xFF00FF00U);
@@ -1188,7 +1226,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     if (combo != Combo::None) {
         runCombo(player, eye, *best, m_difficulty);
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
-                                         "bounce", "pearl", "throw",
+                                         "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on"};
         std::snprintf(line, sizeof line, "BOT MACE: %s | smash %d | taps %d real %d",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged);
@@ -1230,20 +1268,20 @@ void PvpBotModule::tick(sdk::Player* player) {
     const bool waitForCrit = wantJump && m_difficulty == 2 && !falling && cooldown == 0 && ++critWait < 12;
 
     if (ready && !waitForCrit &&
-        best->distance <= (weapon == Weapon::Spear ? SpearReach : skill.reach) && missing < 15.0f && tapAt(AttackButton)) {
+        weapon != Weapon::Spear && best->distance <= skill.reach && missing < 15.0f && tapAt(AttackButton)) {
         ++hits;
         struck = best->actor;
         struckTicks = 9;
         critWait = 0;
         if (m_difficulty > 0) resetTicks = 3;
-        const int extra = weapon == Weapon::Axe ? 3 : weapon == Weapon::Mace ? 6 : weapon == Weapon::Spear ? 8 : 0;
+        const int extra = weapon == Weapon::Axe ? 3 : weapon == Weapon::Mace ? 6 : 0;
         cooldown = skill.hitDelay + extra;
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s | hp %d | taps %d real %d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
-                  seen, hits, damaged, tap::failed() ? " | taps REFUSED" : "");
+                  seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "");
     show(line, 0xFF00FF00U);
 }
 
