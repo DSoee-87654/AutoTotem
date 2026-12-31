@@ -191,6 +191,8 @@ struct Point { float x = 0.0f, y = 0.0f; };
 constexpr Point AttackButton{343.0f / 1280.0f, 335.0f / 592.0f};
 constexpr Point FirstSlot{443.0f / 1280.0f, 557.0f / 592.0f};
 constexpr Point LastSlot{793.0f / 1280.0f, 557.0f / 592.0f};
+// The "+" button, which uses the item in the hand (throws a wind charge or a pearl).
+constexpr Point UseButton{867.0f / 1280.0f, 405.0f / 592.0f};
 
 // Set while frames are drawn, read by the game thread.
 std::atomic<int> screenWidth{0}, screenHeight{0};
@@ -203,6 +205,17 @@ Point correction;     // difference between where a tap is sent and where the ga
 int scanSlot = 0;     // 9 when every hotbar slot has been looked at
 int scanWait = 0;
 int switchTries = 0;
+int maceSlot = -1, windSlot = -1, pearlSlot = -1;
+
+// The mace move: wind charge under the feet, smash on the way down, pearl back down.
+enum class Combo { None, PickWind, LookDown, Jump, PickMace, Air, Bounce, PickPearl, Throw };
+Combo combo = Combo::None;
+int comboTicks = 0;   // time spent in the current step
+int comboPause = 60;  // ticks before the next mace move
+int smashes = 0;
+float comboStartY = 0.0f;
+float previousY = 0.0f;
+int stillTicks = 0;
 
 void forgetPlayer() {
     aggressor.clear();
@@ -215,6 +228,8 @@ void forgetPlayer() {
     scanSlot = 0;
     scanWait = 0;
     switchTries = 0;
+    combo = Combo::None;
+    comboPause = 60;
     wantForward = wantJump = false;
 }
 
@@ -292,10 +307,17 @@ bool equip(sdk::Player* player, bool smash, Weapon& weapon) {
     const Choice now = held ? rate(held, -1, smash) : Choice{};
     weapon = now.weapon;
     if (scanSlot < 9) {
+        if (scanSlot == 0 && scanWait == 0) maceSlot = windSlot = pearlSlot = -1;
         if (scanWait == 0) {
             if (tapAt(slotPoint(scanSlot))) scanWait = 7;
         } else if (--scanWait == 0) {
-            slots[scanSlot] = rate(carriedItem(player), scanSlot, false);
+            const void* stack = carriedItem(player);
+            slots[scanSlot] = rate(stack, scanSlot, false);
+            const auto& items = core::InventoryAccess::get();
+            const auto has = [&](const char* part) { return stack && items.countStack(stack, part) > 0; };
+            if (slots[scanSlot].weapon == Weapon::Mace) maceSlot = scanSlot;
+            if (has("wind_charge") || has("windCharge")) windSlot = scanSlot;
+            if (has("ender_pearl") || has("enderPearl")) pearlSlot = scanSlot;
             ++scanSlot;
         }
         return false;
@@ -395,6 +417,115 @@ float turnToward(sdk::Player* player, const sdk::Vec3& eye, const sdk::Vec3& poi
     sdk::Vec2 delta{(m[1][1] * yaw - m[0][1] * pitch) / det, (m[0][0] * pitch - m[1][0] * yaw) / det};
     if (std::isfinite(delta.x) && std::isfinite(delta.y)) turnDelta(player, &delta);
     return std::fabs(yawError);
+}
+
+void nextStep(Combo step) {
+    combo = step;
+    comboTicks = 0;
+}
+
+void endCombo(int pause) {
+    combo = Combo::None;
+    comboPause = pause;
+}
+
+bool holds(sdk::Player* player, const char* part, const char* other) {
+    const void* stack = carriedItem(player);
+    const auto& items = core::InventoryAccess::get();
+    return stack && (items.countStack(stack, part) > 0 || items.countStack(stack, other) > 0);
+}
+
+// How many degrees the view is still away from looking up or down at the point.
+float pitchError(const sdk::Player* player, const sdk::Vec3& eye, const sdk::Vec3& point) {
+    const float dx = point.x - eye.x, dy = point.y - eye.y, dz = point.z - eye.z;
+    const float want = -std::atan2(dy, std::sqrt(dx * dx + dz * dz)) * 57.29578f;
+    return std::fabs(want - const_cast<sdk::Player*>(player)->rotation().x);
+}
+
+// Runs one tick of the mace move.
+void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, int difficulty) {
+    ++comboTicks;
+    const float flatX = target.aim.x - eye.x, flatZ = target.aim.z - eye.z;
+    const float flat = std::sqrt(flatX * flatX + flatZ * flatZ);
+    const int rest = difficulty == 2 ? 50 : 140;
+    // A step that takes far too long means something went wrong: give up and look again.
+    if (comboTicks > 120) {
+        endCombo(rest);
+        scanSlot = 0;
+        scanWait = 0;
+        return;
+    }
+    switch (combo) {
+    case Combo::PickWind:
+        if (holds(player, "wind_charge", "windCharge")) nextStep(Combo::LookDown);
+        else if (comboTicks % 8 == 1) tapAt(slotPoint(windSlot));
+        break;
+    case Combo::LookDown: {
+        const float yaw = player->rotation().y / 57.29578f;
+        const sdk::Vec3 below{eye.x - std::sin(yaw) * 0.2f, eye.y - 4.0f, eye.z + std::cos(yaw) * 0.2f};
+        turnToward(player, eye, below, 180.0f);
+        if (player->rotation().x > 75.0f) {
+            comboStartY = eye.y;
+            nextStep(Combo::Jump);
+        }
+        break;
+    }
+    case Combo::Jump:
+        wantJump = comboTicks <= 2;
+        if (comboTicks >= 3 && tapAt(UseButton)) {
+            smashes = 0;
+            stillTicks = 0;
+            nextStep(Combo::PickMace);
+        }
+        break;
+    case Combo::PickMace:
+        if (comboTicks >= 2 && tapAt(slotPoint(maceSlot))) nextStep(Combo::Air);
+        break;
+    case Combo::Air: {
+        const float missing = turnToward(player, eye, target.aim, 180.0f);
+        wantForward = flat > 0.8f;
+        const bool aimed = (flat < 0.6f || missing < 25.0f) && pitchError(player, eye, target.aim) < 20.0f;
+        const bool dropping = falling && fallStartY - eye.y > 1.5f;
+        if (dropping && aimed && target.distance <= 3.3f && tapAt(AttackButton)) {
+            ++hits;
+            ++smashes;
+            struck = target.actor;
+            struckTicks = 12;
+            fallStartY = eye.y;
+            nextStep(Combo::Bounce);
+        } else if (comboTicks == 15 && eye.y < comboStartY + 2.0f && smashes == 0) {
+            endCombo(rest);  // the wind charge did not lift us
+        } else if (comboTicks > 15 && stillTicks > 5) {
+            endCombo(rest);  // landed
+        }
+        break;
+    }
+    case Combo::Bounce:
+        turnToward(player, eye, target.aim, 180.0f);
+        if (comboTicks >= 9) {
+            // Bounced high after the first smash: pearl straight back to the target.
+            if (smashes == 1 && pearlSlot >= 0 && eye.y - target.aim.y > 5.0f) nextStep(Combo::PickPearl);
+            else nextStep(Combo::Air);
+        }
+        break;
+    case Combo::PickPearl:
+        turnToward(player, eye, target.aim, 180.0f);
+        if (holds(player, "ender_pearl", "enderPearl")) nextStep(Combo::Throw);
+        else if (comboTicks % 8 == 1) tapAt(slotPoint(pearlSlot));
+        else if (comboTicks > 24) nextStep(Combo::Air);
+        break;
+    case Combo::Throw: {
+        const float missing = turnToward(player, eye, target.aim, 180.0f);
+        if ((flat < 0.6f || missing < 12.0f) && pitchError(player, eye, target.aim) < 12.0f && tapAt(UseButton)) {
+            endCombo(30);  // the sword comes back out, and the next mace move follows soon
+        } else if (comboTicks > 20) {
+            nextStep(Combo::Air);
+        }
+        break;
+    }
+    case Combo::None:
+        break;
+    }
 }
 
 }
@@ -515,6 +646,8 @@ void PvpBotModule::tick(sdk::Player* player) {
         show("BOT OFF - press the sword button", 0xFFFF5555U);
         calibration = {};  // measured again at the next start
         scanSlot = 0;      // and the hotbar is looked through again
+        combo = Combo::None;
+        comboPause = 60;
         lostTicks = 0;
         scanWait = 0;
         lastHurt = player->hurtTime();
@@ -528,6 +661,9 @@ void PvpBotModule::tick(sdk::Player* player) {
         falling = false;
     }
     lastY = eye.y;
+    stillTicks = std::fabs(eye.y - previousY) < 0.02f ? stillTicks + 1 : 0;
+    previousY = eye.y;
+    if (comboPause > 0) --comboPause;
 
     const int hurt = player->hurtTime();
     const bool wasHit = hurt > lastHurt;
@@ -580,9 +716,9 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     char line[160];
     const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
-    const bool smash = falling && fallStartY - eye.y > 1.5f;
+    const bool smash = falling && fallStartY - eye.y > 3.0f;
     Weapon weapon = Weapon::Hand;
-    if (!equip(player, smash, weapon)) {
+    if (combo == Combo::None && !equip(player, smash, weapon)) {
         std::snprintf(line, sizeof line, "BOT: checking your hotbar %d/9, do not touch%s", scanSlot + 1,
                       tap::failed() ? " | taps REFUSED" : "");
         show(line, 0xFF00FF00U);
@@ -608,6 +744,21 @@ void PvpBotModule::tick(sdk::Player* player) {
                 break;
             }
         }
+    }
+
+    // Start the mace move when close, standing, and both the mace and wind charges are there.
+    if (combo == Combo::None && comboPause == 0 && m_difficulty > 0 && maceSlot >= 0 && windSlot >= 0 &&
+        stillTicks > 2 && best->distance < 4.0f) {
+        nextStep(Combo::PickWind);
+    }
+    if (combo != Combo::None) {
+        runCombo(player, eye, *best, m_difficulty);
+        constexpr const char* Steps[] = {"", "wind charge", "look down", "jump", "mace", "in the air",
+                                         "bounce", "pearl", "throw"};
+        std::snprintf(line, sizeof line, "BOT MACE: %s | smash %d | taps %d real %d",
+                      Steps[static_cast<int>(combo)], smashes, hits, damaged);
+        show(line, 0xFF00FFFFU);
+        return;
     }
 
     const float missing = turnToward(player, eye, best->aim, skill.turnStep);
