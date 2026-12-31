@@ -255,12 +255,14 @@ bool glideFromGround = false;
 
 // The mace move: wind charge under the feet, smash on the way down, pearl back down.
 enum class Combo { None, PickWind, Retreat, LookDown, Jump, PickMace, Air, Bounce, PickSpear, Lunge,
-                   PickElytra, Wear, Glide, Rocket, Climb, PickChest, Unwear };
+                   PickElytra, Wear, Glide, Rocket, Climb, PickChest, Unwear, Hover, Dive };
 Combo combo = Combo::None;
 int comboTicks = 0;   // time spent in the current step
 int comboPause = 60;  // ticks before the next mace move
 int smashes = 0;
 int flights = 0;       // elytra flights in this mace move
+bool diving = false;   // past the top of the flight, coming down on the target
+float rise = 0.0f;     // blocks moved up in the last tick
 int damagedBefore = 0;  // to see whether a swing of this dive landed
 int swings = 0;
 constexpr int MaxFlights = 8;
@@ -505,6 +507,7 @@ void nextStep(Combo step) {
 void endCombo(int pause) {
     // Never stop while still wearing the elytra: put the chestplate back first.
     if (wearingElytra && elytraSlot >= 0 && combo != Combo::PickChest && combo != Combo::Unwear) {
+        diving = true;
         nextStep(Combo::PickChest);
         return;
     }
@@ -848,6 +851,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
             // Straight back up with the elytra, again and again while there are rockets.
             if (difficulty > 0 && elytraSlot >= 0 && rocketSlot >= 0 && flights < MaxFlights) {
                 ++flights;
+                diving = false;
                 nextStep(Combo::PickElytra);
             } else {
                 endCombo(rest);
@@ -892,7 +896,12 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         // Gliding starts with a jump press in the air: from the ground that is two presses.
         if (comboTicks == 1) glideFromGround = stillTicks > 2;
         wantJump = comboTicks <= 3 || (glideFromGround && comboTicks >= 8 && comboTicks <= 10);
-        if (comboTicks >= (glideFromGround ? 12 : 5) && tapAt(slotPoint(rocketSlot))) nextStep(Combo::Rocket);
+        if (diving) {
+            turnToward(player, eye, target.aim, 180.0f);
+            if (comboTicks >= 4) nextStep(Combo::Dive);
+        } else if (comboTicks >= (glideFromGround ? 12 : 5) && tapAt(slotPoint(rocketSlot))) {
+            nextStep(Combo::Rocket);
+        }
         break;
     case Combo::Rocket:
     case Combo::Climb: {
@@ -900,7 +909,9 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         const sdk::Vec3 up{eye.x + flatX * near, eye.y + 4.0f, eye.z + flatZ * near};
         turnToward(player, eye, up, 180.0f);
         if (combo == Combo::Climb) {
-            if (comboTicks >= (difficulty == 2 ? 12 : 16)) nextStep(Combo::PickChest);
+            const float high = difficulty == 2 ? 30.0f : 22.0f;
+            if (eye.y - target.aim.y >= high || comboTicks >= 50) nextStep(Combo::PickChest);
+            else if (comboTicks % 10 == 0) tapAt(UseButton);  // another rocket
         } else if (holds(player, "firework", "firework")) {
             if (comboTicks >= 2 && player->rotation().x < -55.0f && tapAt(UseButton)) nextStep(Combo::Climb);
         } else if (comboTicks % 8 == 0) {
@@ -921,11 +932,30 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         turnToward(player, eye, target.aim, 180.0f);
         if (holds(player, "elytra", "elytra")) {
             wearingElytra = false;
-            nextStep(Combo::PickMace);
+            nextStep(diving ? Combo::PickMace : Combo::Hover);
         } else if (comboTicks % 8 == 0) {
             tapAt(UseButton);
         }
         break;
+    case Combo::Hover:
+        // At the top with the chestplate on: line up on the target, then dive.
+        turnToward(player, eye, target.aim, 180.0f);
+        if (eye.y - target.aim.y < 14.0f) {
+            nextStep(Combo::PickMace);  // not high enough for a dive
+        } else if (comboTicks >= 8 || rise < 0.0f) {
+            diving = true;
+            nextStep(Combo::PickElytra);
+        }
+        break;
+    case Combo::Dive: {
+        turnToward(player, eye, target.aim, 180.0f);
+        // Change back early enough: the two taps take a few ticks of falling.
+        const float speed = rise < 0.0f ? -rise : 0.0f;
+        if (eye.y - target.aim.y < 9.0f + speed * 8.0f || target.distance < 10.0f || comboTicks > 60) {
+            nextStep(Combo::PickChest);
+        }
+        break;
+    }
     case Combo::None:
         break;
     }
@@ -1074,6 +1104,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         falling = false;
     }
     lastY = eye.y;
+    rise = eye.y - previousY;
     stillTicks = std::fabs(eye.y - previousY) < 0.02f ? stillTicks + 1 : 0;
     previousY = eye.y;
     if (comboPause > 0) --comboPause;
@@ -1246,7 +1277,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         runCombo(player, eye, *best, m_difficulty);
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
-                                         "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on"};
+                                         "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on", "hover", "dive"};
         std::snprintf(line, sizeof line, "BOT MACE: %s | smash %d | taps %d real %d",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged);
         show(line, 0xFF00FFFFU);
