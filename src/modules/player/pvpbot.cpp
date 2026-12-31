@@ -148,7 +148,7 @@ struct Level {
     float turnStep;     // degrees per tick
     float reach;        // blocks from the eyes to the target's box
 };
-constexpr Level Levels[] = {{22, 9.0f, 2.6f}, {12, 28.0f, 3.1f}, {10, 180.0f, 3.5f}};
+constexpr Level Levels[] = {{22, 9.0f, 2.6f}, {12, 28.0f, 2.9f}, {10, 180.0f, 3.0f}};
 constexpr float SearchRange = 32.0f;
 
 // Game thread state.
@@ -166,6 +166,7 @@ bool falling = false;
 bool moving = false;
 bool jumping = false;
 bool wantForward = false;
+bool wantBack = false;
 bool wantJump = false;
 
 // How the view answers to turn input, measured when the bot starts:
@@ -230,7 +231,7 @@ void forgetPlayer() {
     switchTries = 0;
     combo = Combo::None;
     comboPause = 60;
-    wantForward = wantJump = false;
+    wantForward = wantBack = wantJump = false;
 }
 
 void show(const std::string& text, std::uint32_t color) {
@@ -497,10 +498,10 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         break;
     case Combo::Air: {
         const float missing = turnToward(player, eye, target.aim, 180.0f);
-        wantForward = flat > 0.8f;
+        wantForward = flat > 1.8f;
         const bool aimed = (flat < 0.6f || missing < 25.0f) && pitchError(player, eye, target.aim) < 20.0f;
         const bool dropping = falling && fallStartY - eye.y > 1.5f;
-        if (dropping && aimed && target.distance <= 3.3f && tapAt(AttackButton)) {
+        if (dropping && aimed && target.distance <= 3.2f && tapAt(AttackButton)) {
             ++hits;
             ++smashes;
             struck = target.actor;
@@ -628,19 +629,21 @@ void PvpBotModule::showButton() {
 
 // Movement is written before the game reads this tick's input.
 void PvpBotModule::preTick(sdk::Player* player) {
-    if (!player || (!wantForward && !wantJump && !moving && !jumping)) return;
+    if (!player || (!wantForward && !wantBack && !wantJump && !moving && !jumping)) return;
     auto* input = sdk::moveInputComponent(player);
     if (!input) return;
     const bool active = enabled && m_running;
     const bool forward = active && wantForward;
+    const bool back = active && wantBack && !forward;
     const bool jump = active && wantJump;
-    if (forward || moving) {
+    if (forward || back || moving) {
         input->mRawInputState.set(MoveInputState::Flag::Up, forward);
-        input->mRawInputState.mAnalogMoveVector = {0.0f, forward ? 1.0f : 0.0f};
+        input->mRawInputState.set(MoveInputState::Flag::Down, back);
+        input->mRawInputState.mAnalogMoveVector = {0.0f, forward ? 1.0f : back ? -1.0f : 0.0f};
         input->mRawInputState.set(MoveInputState::Flag::SprintDown, forward && m_difficulty > 0);
     }
     if (jump || jumping) input->mRawInputState.set(MoveInputState::Flag::JumpDown, jump);
-    moving = forward;
+    moving = forward || back;
     jumping = jump;
 }
 
@@ -652,7 +655,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         lastPlayer = player;
         lastLevel = level;
     }
-    wantForward = wantJump = false;
+    wantForward = wantBack = wantJump = false;
     if (!enabled) return;
     readTouches();
 
@@ -776,7 +779,9 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     const float missing = turnToward(player, eye, best->aim, skill.turnStep);
-    wantForward = best->distance > skill.reach - 0.8f && missing < 30.0f;
+    // Stay at the edge of reach: come closer only to hit, and step back when it gets near.
+    wantForward = best->distance > skill.reach - 0.2f && missing < 30.0f;
+    wantBack = m_difficulty > 0 && best->distance < skill.reach - 0.8f && missing < 45.0f;
     // Still looking the wrong way after three seconds: measure the turning again.
     lostTicks = missing > 45.0f ? lostTicks + 1 : 0;
     if (lostTicks > 60) {

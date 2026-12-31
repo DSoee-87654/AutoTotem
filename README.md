@@ -1,4 +1,4 @@
-# PvP Bot 0.9.1
+# PvP Bot 0.9.2
 
 A LeviLauncher mod for Minecraft 1.26.71: a bot that fights with your character, only in your own world.
 Based on BedrockTools by RadiantByte (MIT, see LICENSE).
