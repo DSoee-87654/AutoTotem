@@ -183,9 +183,28 @@ struct Calibration {
     float response[2][2]{};
 };
 Calibration calibration;
-bool slotChecked = false;
 bool switched = false;
-int slotState = 0;  // why the slot cannot be changed: 0 fine, 1 unreadable, 2 does not match
+int slotState = 0;  // why the slot cannot be changed: 0 fine, 1 unreadable, 3 held item not found, 4 no field
+int slotOffset = -1;
+// Numbers inside PlayerInventory that have so far always pointed at the item in the hand.
+constexpr std::size_t SlotFields = 0x200 / sizeof(int);
+bool slotField[SlotFields];
+bool slotFieldsReady = false;
+unsigned slotsSeen = 0;
+
+// The arguments of an attack made by the player's own hand, repeated for the bot's attacks.
+struct HitShape {
+    bool known = false;
+    bool flag = false;
+    int form = 0;  // 0: a plain value, 1: a position, 2: some other object
+    std::uintptr_t value = 0;
+    alignas(16) unsigned char object[64]{};
+};
+HitShape hitShape;
+bool ownAttack = false;
+const void* struck = nullptr;  // last target hit, only ever compared with live actors
+int struckTicks = 0;
+int damaged = 0;
 
 void forgetPlayer() {
     gameMode = nullptr;
@@ -196,7 +215,12 @@ void forgetPlayer() {
     aggressorTicks = 0;
     lastHurt = 0;
     calibration = {};
-    slotChecked = false;
+    slotOffset = -1;
+    slotFieldsReady = false;
+    slotsSeen = 0;
+    hitShape = {};
+    struck = nullptr;
+    struckTicks = 0;
     wantForward = wantJump = false;
 }
 
@@ -271,6 +295,70 @@ Choice rate(const void* stack, int slot, bool smash) {
     return {slot, Weapon::Hand, 0};
 }
 
+// Where the player's inventory keeps its items.
+bool inventory(const sdk::Player* player, std::uintptr_t& proxy, std::uintptr_t& begin) {
+    using namespace sdk::offsets::Inventory;
+    std::uintptr_t container = 0;
+    const auto base = reinterpret_cast<std::uintptr_t>(player);
+    return safeRead(base + PlayerInventory, &proxy, sizeof proxy) &&
+        safeRead(proxy + PlayerInventoryContainer, &container, sizeof container) &&
+        safeRead(container + FillingContainerItems, &begin, sizeof begin) && begin;
+}
+
+// Learns which number holds the selected hotbar slot by watching the hand change.
+void learnSlot(const sdk::Player* player) {
+    using namespace sdk::offsets::Inventory;
+    if (slotOffset >= 0) return;
+    constexpr std::size_t StackItem = 0x8;  // the item type inside an item stack
+    const void* held = carriedItem ? carriedItem(player) : nullptr;
+    std::uintptr_t proxy = 0, begin = 0, heldItem = 0;
+    if (!held || !inventory(player, proxy, begin) ||
+        !safeRead(reinterpret_cast<std::uintptr_t>(held) + StackItem, &heldItem, sizeof heldItem)) {
+        slotState = 1;
+        return;
+    }
+    unsigned matching = 0;  // hotbar slots holding the same kind of item as the hand
+    for (int slot = 0; slot < 9; ++slot) {
+        std::uintptr_t item = 0;
+        if (safeRead(begin + slot * ItemStackSize + StackItem, &item, sizeof item) && item == heldItem) {
+            matching |= 1U << slot;
+        }
+    }
+    if (!matching) {
+        slotState = 3;
+        return;
+    }
+    if (!slotFieldsReady) {
+        std::fill(std::begin(slotField), std::end(slotField), true);
+        slotFieldsReady = true;
+        slotsSeen = 0;
+    }
+    int only = -1, left = 0;
+    for (std::size_t i = 2; i < SlotFields; ++i) {  // the first 8 bytes are a function table
+        if (!slotField[i]) continue;
+        int value = -1;
+        if (!safeRead(proxy + i * sizeof(int), &value, sizeof value) || value < 0 || value > 8 ||
+            !(matching & (1U << value))) {
+            slotField[i] = false;
+            continue;
+        }
+        only = static_cast<int>(i);
+        ++left;
+    }
+    if ((matching & (matching - 1)) == 0) slotsSeen |= matching;  // the slot is certain
+    slotState = 2;
+    if (!left) {
+        slotState = 4;
+        slotFieldsReady = false;  // try again from the start
+        return;
+    }
+    // Two different slots must have been seen, so an unrelated number cannot pass by chance.
+    if (left == 1 && (slotsSeen & (slotsSeen - 1))) {
+        slotOffset = only * static_cast<int>(sizeof(int));
+        slotState = 0;
+    }
+}
+
 // Selects the best weapon on the hotbar and returns what is in the hand afterwards.
 // The selected slot is only changed after it has been checked against the item really held.
 Weapon equip(sdk::Player* player, bool smash, bool& canSwitch) {
@@ -279,41 +367,18 @@ Weapon equip(sdk::Player* player, bool smash, bool& canSwitch) {
     const void* held = carriedItem ? carriedItem(player) : nullptr;
     if (!held) return Weapon::Hand;
     const Weapon inHand = rate(held, 0, smash).weapon;
-    std::uintptr_t proxy = 0, container = 0, begin = 0;
-    const auto base = reinterpret_cast<std::uintptr_t>(player);
-    if (!safeRead(base + PlayerInventory, &proxy, sizeof proxy) ||
-        !safeRead(proxy + PlayerInventoryContainer, &container, sizeof container) ||
-        !safeRead(container + FillingContainerItems, &begin, sizeof begin) || !begin) return inHand;
-    // PlayerInventory keeps the selected hotbar slot at 0x10 and the selected container at 0xB0.
-    // The held item may be a copy, so it is compared by content and not by address.
-    constexpr std::size_t SelectedSlot = 0x10;
-    constexpr std::size_t SelectedContainer = 0xB0;
-    constexpr std::size_t StackItem = 0x8;  // the item type inside an item stack
+    std::uintptr_t proxy = 0, begin = 0;
     int selected = -1;
-    std::uint8_t containerId = 0xFF;
-    std::uintptr_t heldItem = 0, slotItem = 0;
-    if (!safeRead(proxy + SelectedSlot, &selected, sizeof selected) || selected < 0 || selected > 8 ||
-        !safeRead(proxy + SelectedContainer, &containerId, sizeof containerId) || containerId != 0 ||
-        !safeRead(reinterpret_cast<std::uintptr_t>(held) + StackItem, &heldItem, sizeof heldItem) ||
-        !safeRead(begin + selected * ItemStackSize + StackItem, &slotItem, sizeof slotItem)) {
-        slotState = 1;
-        return inHand;
-    }
-    if (heldItem == slotItem) slotChecked = true;
-    // Until the held item has matched once, the offset is not trusted and nothing is written.
-    if (!slotChecked) {
-        slotState = 2;
-        return inHand;
-    }
-    slotState = 0;
+    if (slotOffset < 0 || !inventory(player, proxy, begin) ||
+        !safeRead(proxy + slotOffset, &selected, sizeof selected) || selected < 0 || selected > 8) return inHand;
     canSwitch = true;
-    Choice best = rate(held, selected, smash);
+    Choice best = rate(reinterpret_cast<const void*>(begin + selected * ItemStackSize), selected, smash);
     for (int slot = 0; slot < 9; ++slot) {
         const Choice other = rate(reinterpret_cast<const void*>(begin + slot * ItemStackSize), slot, smash);
         if (other.score > best.score) best = other;
     }
     if (best.slot != selected) {
-        *reinterpret_cast<int*>(proxy + SelectedSlot) = best.slot;
+        *reinterpret_cast<int*>(proxy + slotOffset) = best.slot;
         switched = true;
     }
     return best.weapon;
@@ -448,7 +513,24 @@ void PvpBotModule::onInit() {
     __android_log_print(ANDROID_LOG_INFO, "PvpBot", "server slots %d", tickSlotsHooked);
 
     events::bus().subscribe<events::AttackEvent>([](auto& event) {
-        captureGameMode(static_cast<const sdk::Player*>(lastPlayer), event.gameMode);
+        if (ownAttack) return;
+        const auto* player = static_cast<const sdk::Player*>(lastPlayer);
+        captureGameMode(player, event.gameMode);
+        if (!player || !event.target) return;
+        hitShape.flag = event.argument2 != nullptr;
+        hitShape.value = reinterpret_cast<std::uintptr_t>(event.argument3);
+        hitShape.form = 0;
+        float point[3];
+        if (safeRead(hitShape.value, point, sizeof point)) {
+            const sdk::Vec3 at = event.target->position();
+            const bool position = std::fabs(point[0] - at.x) < 6.0f && std::fabs(point[1] - at.y) < 6.0f &&
+                std::fabs(point[2] - at.z) < 6.0f;
+            hitShape.form = position ? 1 : 2;
+            if (!position && !safeRead(hitShape.value, hitShape.object, sizeof hitShape.object)) {
+                hitShape.form = 0;
+            }
+        }
+        hitShape.known = true;
     });
     events::bus().subscribe<events::LocalPlayerPreTickEvent>([this](auto& event) { preTick(event.player); });
     events::bus().subscribe<events::LocalPlayerTickEvent>([this](auto& event) { tick(event.player); });
@@ -520,6 +602,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     wantForward = wantJump = false;
     if (!enabled) return;
+    if (ownWorld()) learnSlot(player);
 
     if (!m_running) {
         show("BOT OFF - press the sword button", 0xFFFF5555U);
@@ -594,7 +677,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
     if (!best) {
         std::snprintf(line, sizeof line, "BOT ON %s: no target%s", skillName,
-                      mode ? "" : " | hit something once");
+                      hitShape.known ? "" : " | hit a mob once yourself");
         show(line, 0xFF00FF00U);
         return;
     }
@@ -611,6 +694,17 @@ void PvpBotModule::tick(sdk::Player* player) {
     const Weapon weapon = equip(player, smash, canSwitch);
     if (switched) cooldown = std::max(cooldown, 2);  // let the new item reach the hand
 
+    // Count the hits the game really registered.
+    if (struckTicks > 0 && --struckTicks >= 0) {
+        for (const auto& t : near) {
+            if (t.actor == struck && t.actor->hurtTime() > 0) {
+                ++damaged;
+                struckTicks = 0;
+                break;
+            }
+        }
+    }
+
     const float missing = turnToward(player, eye, best->aim, skill.turnStep);
     wantForward = best->distance > skill.reach - 0.8f && missing < 30.0f;
 
@@ -621,19 +715,29 @@ void PvpBotModule::tick(sdk::Player* player) {
     if (weapon == Weapon::Mace && smash) ready = true;
     const bool waitForCrit = wantJump && m_difficulty == 2 && !falling && cooldown == 0 && ++critWait < 12;
 
-    if (mode && ready && !waitForCrit && best->distance <= skill.reach && missing < 25.0f) {
+    if (mode && hitShape.known && ready && !waitForCrit && best->distance <= skill.reach && missing < 25.0f) {
         const sdk::Vec3 point = best->aim;
-        attack(mode, best->actor, true, &point);
+        const void* argument = reinterpret_cast<const void*>(hitShape.value);
+        if (hitShape.form == 1) argument = &point;
+        else if (hitShape.form == 2) argument = hitShape.object;
+        ownAttack = true;
+        attack(mode, best->actor, hitShape.flag, argument);
+        ownAttack = false;
         ++hits;
+        struck = best->actor;
+        struckTicks = 9;
         critWait = 0;
         const int extra = weapon == Weapon::Axe ? 3 : weapon == Weapon::Mace ? 6 : 0;
         cooldown = skill.hitDelay + extra;
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s%s | turn %.0f | hits %d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT ON %s: %s %.1f | %s%s | hits %d real %d | %s%d%d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
-                  canSwitch ? "" : slotState == 1 ? " (manual 1)" : " (manual 2)", missing, hits, mode ? "" : " | hit something once");
+                  canSwitch ? "" : slotState == 1 ? " (slot 1)" : slotState == 3 ? " (slot 3)" :
+                      slotState == 4 ? " (slot 4)" : " (change slots)",
+                  hits, damaged, hitShape.known ? "k" : "", hitShape.flag ? 1 : 0, hitShape.form,
+                  hitShape.known ? "" : " HIT THE MOB ONCE YOURSELF");
     show(line, 0xFF00FF00U);
 }
 
