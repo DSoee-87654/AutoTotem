@@ -225,6 +225,23 @@ int fleePause = 0;
 int meals = 0;
 int lowTicks = 0;
 constexpr int LowHearts = 4;
+
+// Everything that is not a plain hit: shooting, throwing, the spear rush and cobwebs.
+int bowSlot = -1, crossbowSlot = -1, tridentSlot = -1, webSlot = -1;
+enum class Act { None, Bow, Crossbow, Trident, Rush, Pearl, Web };
+constexpr const char* ActNames[] = {"", "bow", "crossbow", "trident", "spear rush", "pearl", "cobweb"};
+Act act = Act::None;
+int actStep = 0;
+int actTicks = 0;
+int actPause = 60;
+int webPause = 0;
+int pearlPause = 0;
+const void* movingActor = nullptr;  // whose movement is being followed
+sdk::Vec3 movingAt{}, movingBy{};
+int wantStrafe = 0;  // 1 left, -1 right
+int strafeSide = 1;
+int strafeTicks = 0;
+int resetTicks = 0;  // short stop after a hit, so the next sprint hit knocks back again
 bool wearingElytra = false;
 bool glideFromGround = false;
 constexpr float SpearReach = 4.3f;
@@ -257,7 +274,13 @@ void forgetPlayer() {
     flee = Flee::None;
     fleePause = 0;
     lowTicks = 0;
+    act = Act::None;
+    actPause = 60;
+    webPause = pearlPause = 0;
+    movingActor = nullptr;
+    wantStrafe = 0;
     wantForward = wantBack = wantJump = false;
+    wantStrafe = 0;
 }
 
 void show(const std::string& text, std::uint32_t color) {
@@ -338,6 +361,7 @@ bool equip(sdk::Player* player, bool smash, bool spear, bool mace, Weapon& weapo
     weapon = now.weapon;
     if (scanSlot < 9) {
         if (scanSlot == 0 && scanWait == 0) maceSlot = windSlot = pearlSlot = elytraSlot = rocketSlot = spearSlot = appleSlot = -1;
+        if (scanSlot == 0 && scanWait == 0) bowSlot = crossbowSlot = tridentSlot = webSlot = -1;
         if (scanWait == 0) {
             if (tapAt(slotPoint(scanSlot))) scanWait = 7;
         } else if (--scanWait == 0) {
@@ -352,6 +376,10 @@ bool equip(sdk::Player* player, bool smash, bool spear, bool mace, Weapon& weapo
             if (has("firework") && !has("harge")) rocketSlot = scanSlot;
             if (slots[scanSlot].weapon == Weapon::Spear) spearSlot = scanSlot;
             if (has("apple") || has("Apple")) appleSlot = scanSlot;
+            if (has("crossbow")) crossbowSlot = scanSlot;
+            else if (has("bow") && !has("bowl")) bowSlot = scanSlot;
+            if (has("trident")) tridentSlot = scanSlot;
+            if (has("web")) webSlot = scanSlot;
             ++scanSlot;
         }
         return false;
@@ -565,6 +593,146 @@ void readHearts(int width, int height) {
         if (c[0] > 140 && c[1] < 90 && c[2] < 90) ++red;
     }
     hearts = red > 0 ? red : -1;
+}
+
+// Where to look so that something thrown at "speed" blocks a tick lands on the target.
+sdk::Vec3 leadAim(const sdk::Vec3& eye, const Target& target, float speed, float gravity) {
+    const float dx = target.aim.x - eye.x, dz = target.aim.z - eye.z;
+    const float ticks = std::sqrt(dx * dx + dz * dz) / speed * 1.07f;  // the air slows it
+    return {target.aim.x + movingBy.x * ticks, target.aim.y + 0.5f * gravity * ticks * ticks,
+            target.aim.z + movingBy.z * ticks};
+}
+
+void startAct(Act kind) {
+    act = kind;
+    actStep = 0;
+    actTicks = 0;
+}
+
+void endAct(int pause) {
+    act = Act::None;
+    actPause = pause;
+}
+
+int actSlot() {
+    switch (act) {
+    case Act::Bow: return bowSlot;
+    case Act::Crossbow: return crossbowSlot;
+    case Act::Trident: return tridentSlot;
+    case Act::Rush: return spearSlot;
+    case Act::Pearl: return pearlSlot;
+    case Act::Web: return webSlot;
+    default: return -1;
+    }
+}
+
+bool holdsForAct(sdk::Player* player) {
+    switch (act) {
+    case Act::Bow: return holds(player, "bow", "bow") && !holds(player, "crossbow", "crossbow");
+    case Act::Crossbow: return holds(player, "crossbow", "crossbow");
+    case Act::Trident: return holds(player, "trident", "trident");
+    case Act::Rush: return holds(player, "spear", "spear");
+    case Act::Pearl: return holds(player, "ender_pearl", "enderPearl");
+    case Act::Web: return holds(player, "web", "web");
+    default: return false;
+    }
+}
+
+// Runs one tick of the move. Step 0 takes the item, then each kind has its own steps.
+void runAct(sdk::Player* player, const sdk::Vec3& eye, const Target& target, int difficulty) {
+    ++actTicks;
+    const bool shooting = act == Act::Bow || act == Act::Crossbow || act == Act::Trident;
+    const int rest = shooting ? (difficulty == 2 ? 50 : 80) : difficulty == 2 ? 10 : 40;
+    if (actSlot() < 0 || actTicks > 90) {
+        endAct(rest);
+        return;
+    }
+    if (actStep == 0) {
+        if (holdsForAct(player)) {
+            actStep = 1;
+            actTicks = 0;
+        } else if (actTicks > 24) {
+            int* const gone[] = {nullptr, &bowSlot, &crossbowSlot, &tridentSlot, &spearSlot, &pearlSlot, &webSlot};
+            *gone[static_cast<int>(act)] = -1;
+            endAct(rest);
+        } else if (actTicks % 8 == 1) {
+            tapAt(slotPoint(actSlot()));
+        }
+        return;
+    }
+    const auto next = [] {
+        ++actStep;
+        actTicks = 0;
+    };
+    switch (act) {
+    case Act::Bow:
+    case Act::Trident: {
+        const float speed = act == Act::Bow ? 2.9f : 2.3f;
+        const float missing = turnToward(player, eye, leadAim(eye, target, speed, 0.05f), 180.0f);
+        if (actStep == 1) {
+            if (missing < 20.0f && tapAt(UseButton, act == Act::Bow ? 1150 : 750)) next();
+        } else if (actTicks > (act == Act::Bow ? 27 : 19)) {
+            endAct(rest);
+        }
+        break;
+    }
+    case Act::Crossbow: {
+        const float missing = turnToward(player, eye, leadAim(eye, target, 3.1f, 0.05f), 180.0f);
+        if (actStep == 1) {
+            if (tapAt(UseButton, 1400)) next();  // hold to load
+        } else if (actStep == 2) {
+            if (actTicks > 34 && missing < 6.0f && tapAt(UseButton)) next();  // tap to shoot
+        } else if (actTicks > 6) {
+            endAct(rest);
+        }
+        break;
+    }
+    case Act::Rush: {
+        // Holding use lowers the spear: the faster the run, the harder it hits.
+        const float missing = turnToward(player, eye, target.aim, 180.0f);
+        wantForward = missing < 45.0f;
+        if (actStep == 1) {
+            if (missing < 20.0f && tapAt(UseButton, 1800)) next();
+        } else if (target.distance < 2.0f || actTicks > 38) {
+            endAct(rest);
+        }
+        break;
+    }
+    case Act::Pearl: {
+        const float missing = turnToward(player, eye, leadAim(eye, target, 1.5f, 0.03f), 180.0f);
+        if (actStep == 1 && missing < 8.0f && actTicks > 3 && tapAt(UseButton)) {
+            pearlPause = 200;
+            endAct(rest);
+        }
+        break;
+    }
+    case Act::Web: {
+        const sdk::AABB box = target.actor->bounds();
+        const sdk::Vec3 feet{target.aim.x, box.min.y - 0.05f, target.aim.z};
+        turnToward(player, eye, feet, 180.0f);
+        if (actStep == 1 && actTicks > 2 && pitchError(player, eye, feet) < 8.0f && tapAt(UseButton)) {
+            webPause = 200;
+            endAct(rest);
+        }
+        break;
+    }
+    case Act::None:
+        break;
+    }
+}
+
+// Which move suits this target right now.
+Act chooseAct(const sdk::Vec3& eye, const Target& target, int difficulty) {
+    const float d = target.distance;
+    const bool level = std::fabs(target.aim.y - eye.y) < 6.0f;  // not far below in a cave
+    if (!level) return Act::None;
+    if (target.player && webSlot >= 0 && webPause == 0 && d < 4.0f) return Act::Web;
+    if (d >= 9.0f && crossbowSlot >= 0) return Act::Crossbow;
+    if (d >= 9.0f && bowSlot >= 0) return Act::Bow;
+    if (d >= 9.0f && tridentSlot >= 0) return Act::Trident;
+    if (d >= 6.0f && d <= 14.0f && spearSlot >= 0) return Act::Rush;
+    if (d >= 16.0f && pearlSlot >= 0 && pearlPause == 0 && difficulty == 2) return Act::Pearl;
+    return Act::None;
 }
 
 // Runs one tick of the mace move.
@@ -813,21 +981,25 @@ void PvpBotModule::showButton() {
 
 // Movement is written before the game reads this tick's input.
 void PvpBotModule::preTick(sdk::Player* player) {
-    if (!player || (!wantForward && !wantBack && !wantJump && !moving && !jumping)) return;
+    if (!player || (!wantForward && !wantBack && !wantStrafe && !wantJump && !moving && !jumping)) return;
     auto* input = sdk::moveInputComponent(player);
     if (!input) return;
     const bool active = enabled && m_running;
     const bool forward = active && wantForward;
     const bool back = active && wantBack && !forward;
     const bool jump = active && wantJump;
-    if (forward || back || moving) {
+    const int strafe = active ? wantStrafe : 0;
+    if (forward || back || strafe || moving) {
         input->mRawInputState.set(MoveInputState::Flag::Up, forward);
         input->mRawInputState.set(MoveInputState::Flag::Down, back);
-        input->mRawInputState.mAnalogMoveVector = {0.0f, forward ? 1.0f : back ? -1.0f : 0.0f};
+        input->mRawInputState.set(MoveInputState::Flag::Left, strafe > 0);
+        input->mRawInputState.set(MoveInputState::Flag::Right, strafe < 0);
+        input->mRawInputState.mAnalogMoveVector = {static_cast<float>(strafe),
+                                                   forward ? 1.0f : back ? -1.0f : 0.0f};
         input->mRawInputState.set(MoveInputState::Flag::SprintDown, forward && m_difficulty > 0);
     }
     if (jump || jumping) input->mRawInputState.set(MoveInputState::Flag::JumpDown, jump);
-    moving = forward || back;
+    moving = forward || back || strafe;
     jumping = jump;
 }
 
@@ -840,6 +1012,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         lastLevel = level;
     }
     wantForward = wantBack = wantJump = false;
+    wantStrafe = 0;
     if (!enabled) return;
     readTouches();
 
@@ -850,6 +1023,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         combo = Combo::None;
         comboPause = 60;
         flee = Flee::None;
+        act = Act::None;
         lostTicks = 0;
         scanWait = 0;
         lastHurt = player->hurtTime();
@@ -933,12 +1107,49 @@ void PvpBotModule::tick(sdk::Player* player) {
         combo = Combo::None;
         startFlee();
     }
+    // Nothing close and some hearts missing: eat before the next fight.
+    if (flee == Flee::None && act == Act::None && combo == Combo::None && fleePause == 0 && scanSlot >= 9 &&
+        appleSlot >= 0 && m_difficulty > 0 && seen >= 1 && seen <= 6 && (!best || best->distance > 12.0f)) {
+        flee = Flee::Apple;
+        fleeTicks = 0;
+        meals = 0;
+    }
     if (flee != Flee::None) {
+        act = Act::None;
         runFlee(player, eye, best);
         constexpr const char* Steps[] = {"", "spear", "running", "apple", "eating"};
         std::snprintf(line, sizeof line, "BOT HEAL: %s | hearts %d", Steps[static_cast<int>(flee)], seen);
         show(line, 0xFFFFFF00U);
         return;
+    }
+
+    if (actPause > 0) --actPause;
+    if (webPause > 0) --webPause;
+    if (pearlPause > 0) --pearlPause;
+    // How the target is moving, to shoot ahead of it.
+    if (best && best->actor == movingActor) {
+        movingBy = {best->aim.x - movingAt.x, 0.0f, best->aim.z - movingAt.z};
+    } else {
+        movingBy = {};
+    }
+    movingActor = best ? best->actor : nullptr;
+    if (best) movingAt = best->aim;
+
+    if (best && act == Act::None && combo == Combo::None && actPause == 0 && m_difficulty > 0 &&
+        scanSlot >= 9 && calibration.done) {
+        const Act next = chooseAct(eye, *best, m_difficulty);
+        if (next != Act::None) startAct(next);
+    }
+    if (act != Act::None) {
+        if (!best) {
+            endAct(10);
+        } else {
+            runAct(player, eye, *best, m_difficulty);
+            std::snprintf(line, sizeof line, "BOT: %s %.1f | step %d | hp %d", ActNames[static_cast<int>(act)],
+                          best->distance, actStep, seen);
+            show(line, 0xFF00FFFFU);
+            return;
+        }
     }
 
     if (combo == Combo::None && !equip(player, smash, spear, mace, weapon)) {
@@ -996,6 +1207,21 @@ void PvpBotModule::tick(sdk::Player* player) {
         lostTicks = 0;
     }
 
+    if (m_difficulty > 0) {
+        // Circle around the target, changing side now and then and after being hit.
+        if (wasHit || ++strafeTicks > 25) {
+            strafeSide = -strafeSide;
+            strafeTicks = 0;
+        }
+        if (best->distance < skill.reach + 1.0f && missing < 30.0f) wantStrafe = strafeSide;
+        if (resetTicks > 0) {
+            --resetTicks;
+            wantForward = false;
+        }
+        // Jumping the moment we are hit shortens the knockback.
+        if (m_difficulty == 2 && wasHit) wantJump = true;
+    }
+
     // A sword gets jumps for critical hits.
     const bool close = best->distance < skill.reach + 0.5f;
     if ((weapon == Weapon::Sword || weapon == Weapon::Mace) && m_difficulty > 0 && close && cooldown <= 3) wantJump = true;
@@ -1009,6 +1235,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         struck = best->actor;
         struckTicks = 9;
         critWait = 0;
+        if (m_difficulty > 0) resetTicks = 3;
         const int extra = weapon == Weapon::Axe ? 3 : weapon == Weapon::Mace ? 6 : weapon == Weapon::Spear ? 8 : 0;
         cooldown = skill.hitDelay + extra;
         fallStartY = eye.y;
