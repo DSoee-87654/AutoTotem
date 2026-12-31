@@ -17,6 +17,8 @@
 #include <pl/Input.hpp>
 #include <pl/ModMenu.hpp>
 
+#include <EGL/egl.h>
+
 #include <algorithm>
 #include <android/log.h>
 #include <atomic>
@@ -147,7 +149,7 @@ struct Level {
     float reach;        // blocks from the eyes to the target's box
 };
 constexpr Level Levels[] = {{22, 9.0f, 2.6f}, {12, 28.0f, 3.1f}, {10, 180.0f, 3.5f}};
-constexpr float SearchRange = 16.0f;
+constexpr float SearchRange = 32.0f;
 
 // Game thread state.
 const void* lastPlayer = nullptr;
@@ -181,17 +183,21 @@ int keyWait = 0;
 const void* struck = nullptr;  // last target tapped at, only ever compared with live actors
 int struckTicks = 0;
 int damaged = 0;
+int lostTicks = 0;    // how long the view has been far from the target
 
-// Screen positions learned from the player's own taps. Written by the touch thread
-// (the raw values) and read by the game thread.
+// Where this player's buttons are, as parts of the screen width and height, measured from
+// a recording of their layout: the attack button and the first and last hotbar boxes.
 struct Point { float x = 0.0f, y = 0.0f; };
-std::atomic<float> userX{0}, userY{0}, echoX{0}, echoY{0};
-std::atomic<int> userTaps{0}, echoTaps{0};
-Point attackButton, firstSlot, lastSlot;
-int learned = 0;      // 0 attack button, 1 first slot, 2 last slot, 3 done
-int seenTaps = 0;
+constexpr Point AttackButton{343.0f / 1280.0f, 335.0f / 592.0f};
+constexpr Point FirstSlot{443.0f / 1280.0f, 557.0f / 592.0f};
+constexpr Point LastSlot{793.0f / 1280.0f, 557.0f / 592.0f};
+
+// Set while frames are drawn, read by the game thread.
+std::atomic<int> screenWidth{0}, screenHeight{0};
+// Where the game reported our own last tap, written by the touch thread.
+std::atomic<float> echoX{0}, echoY{0};
+std::atomic<int> echoTaps{0};
 int seenEchoes = 0;
-int tapPause = 0;
 Point sentTap;
 Point correction;     // difference between where a tap is sent and where the game reports it
 int scanSlot = 0;     // 9 when every hotbar slot has been looked at
@@ -253,8 +259,11 @@ Choice rate(const void* stack, int slot, bool smash) {
     return {slot, Weapon::Hand, 0};
 }
 
-bool tapAt(const Point& point) {
-    const Point target{point.x + correction.x, point.y + correction.y};
+bool tapAt(const Point& part) {
+    const float width = static_cast<float>(screenWidth.load());
+    const float height = static_cast<float>(screenHeight.load());
+    if (width <= 0.0f || height <= 0.0f) return false;
+    const Point target{part.x * width + correction.x, part.y * height + correction.y};
     if (!tap::press(target.x, target.y)) return false;
     sentTap = target;
     return true;
@@ -262,32 +271,16 @@ bool tapAt(const Point& point) {
 
 Point slotPoint(int slot) {
     const float part = static_cast<float>(slot) / 8.0f;
-    return {firstSlot.x + (lastSlot.x - firstSlot.x) * part, firstSlot.y + (lastSlot.y - firstSlot.y) * part};
+    return {FirstSlot.x + (LastSlot.x - FirstSlot.x) * part, FirstSlot.y};
 }
 
-// Keeps what the touch thread saw up to date: the learned positions and the correction.
-void readTouches(bool m_listening) {
-    if (tapPause > 0) --tapPause;
+// Corrects the tap position from where the game reported the last one.
+void readTouches() {
     const int echoes = echoTaps.load();
-    if (echoes != seenEchoes) {
-        seenEchoes = echoes;
-        const Point off{sentTap.x - echoX.load(), sentTap.y - echoY.load()};
-        if (std::fabs(off.x) < 250.0f && std::fabs(off.y) < 250.0f) correction = off;
-    }
-    const int taps = userTaps.load();
-    if (taps == seenTaps) return;
-    seenTaps = taps;
-    if (!m_listening || learned >= 3 || tapPause > 0) return;
-    const Point at{userX.load(), userY.load()};
-    if (learned == 0) attackButton = at;
-    else if (learned == 1) firstSlot = at;
-    else lastSlot = at;
-    ++learned;
-    tapPause = 12;
-    // The two slots must lie on one row, far apart.
-    if (learned == 3 && (lastSlot.x - firstSlot.x < 100.0f || std::fabs(lastSlot.y - firstSlot.y) > 80.0f)) {
-        learned = 1;
-    }
+    if (echoes == seenEchoes) return;
+    seenEchoes = echoes;
+    const Point off{sentTap.x - echoX.load(), sentTap.y - echoY.load()};
+    if (std::fabs(off.x) < 250.0f && std::fabs(off.y) < 250.0f) correction = off;
 }
 
 Choice slots[9];
@@ -426,6 +419,16 @@ void PvpBotModule::onInit() {
     }
     __android_log_print(ANDROID_LOG_INFO, "PvpBot", "server slots %d", tickSlotsHooked);
 
+    events::bus().subscribe<events::FrameEvent>([](auto&) {
+        EGLint width = 0, height = 0;
+        const EGLDisplay display = eglGetCurrentDisplay();
+        const EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+        if (eglQuerySurface(display, surface, EGL_WIDTH, &width) &&
+            eglQuerySurface(display, surface, EGL_HEIGHT, &height) && width > height) {
+            screenWidth = width;
+            screenHeight = height;
+        }
+    });
     pl::input::registerTouchCallback([](const pl::input::TouchEvent& event) {
         const int action = event.action & 0xFF;
         if (action != 0 && action != 5) return false;  // only a finger going down
@@ -433,10 +436,6 @@ void PvpBotModule::onInit() {
             echoX = event.x;
             echoY = event.y;
             ++echoTaps;
-        } else {
-            userX = event.x;
-            userY = event.y;
-            ++userTaps;
         }
         return false;
     });
@@ -450,7 +449,6 @@ void PvpBotModule::onEnable() {
 
 void PvpBotModule::onDisable() {
     m_running = false;
-    learned = 0;  // switching the mod off and on asks for the buttons again
     pl::modmenu::unregisterButton(ButtonId);
     clearText();
 }
@@ -511,13 +509,13 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     wantForward = wantJump = false;
     if (!enabled) return;
-    readTouches(m_running);
+    readTouches();
 
     if (!m_running) {
         show("BOT OFF - press the sword button", 0xFFFF5555U);
         calibration = {};  // measured again at the next start
         scanSlot = 0;      // and the hotbar is looked through again
-        tapPause = 10;     // the tap on the bot button itself is not one to learn
+        lostTicks = 0;
         scanWait = 0;
         lastHurt = player->hurtTime();
         return;
@@ -582,13 +580,6 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     char line[160];
     const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
-    if (learned < 3) {
-        constexpr const char* Ask[] = {"TAP your ATTACK button", "TAP hotbar box 1 (far left)",
-                                       "TAP hotbar box 9 (last one before ...)"};
-        std::snprintf(line, sizeof line, "BOT setup %d/3: %s", learned + 1, Ask[learned]);
-        show(line, 0xFFFFFF00U);
-        return;
-    }
     const bool smash = falling && fallStartY - eye.y > 1.5f;
     Weapon weapon = Weapon::Hand;
     if (!equip(player, smash, weapon)) {
@@ -621,6 +612,12 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     const float missing = turnToward(player, eye, best->aim, skill.turnStep);
     wantForward = best->distance > skill.reach - 0.8f && missing < 30.0f;
+    // Still looking the wrong way after three seconds: measure the turning again.
+    lostTicks = missing > 45.0f ? lostTicks + 1 : 0;
+    if (lostTicks > 60) {
+        calibration = {};
+        lostTicks = 0;
+    }
 
     // A sword gets jumps for critical hits.
     const bool close = best->distance < skill.reach + 0.5f;
@@ -629,7 +626,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     if (weapon == Weapon::Mace && smash) ready = true;
     const bool waitForCrit = wantJump && m_difficulty == 2 && !falling && cooldown == 0 && ++critWait < 12;
 
-    if (ready && !waitForCrit && best->distance <= skill.reach && missing < 15.0f && tapAt(attackButton)) {
+    if (ready && !waitForCrit && best->distance <= skill.reach && missing < 15.0f && tapAt(AttackButton)) {
         ++hits;
         struck = best->actor;
         struckTicks = 9;
