@@ -149,7 +149,7 @@ struct Level {
     float turnStep;     // degrees per tick
     float reach;        // blocks from the eyes to the target's box
 };
-constexpr Level Levels[] = {{22, 9.0f, 2.6f}, {12, 28.0f, 2.9f}, {10, 180.0f, 3.0f}};
+constexpr Level Levels[] = {{22, 9.0f, 2.6f}, {10, 45.0f, 2.9f}, {8, 180.0f, 3.0f}};
 constexpr float SearchRange = 32.0f;
 
 // Game thread state.
@@ -338,7 +338,7 @@ Choice rate(const void* stack, int slot, bool smash) {
     return {slot, Weapon::Hand, 0};
 }
 
-bool tapAt(const Point& part, int holdMs = 60) {
+bool tapAt(const Point& part, int holdMs = 40) {
     const float width = static_cast<float>(screenWidth.load());
     const float height = static_cast<float>(screenHeight.load());
     if (width <= 0.0f || height <= 0.0f) return false;
@@ -414,7 +414,7 @@ bool equip(sdk::Player* player, bool smash, Weapon& weapon) {
     if (best < 0) {
         switchTries = 0;
     } else if (keyWait == 0 && tapAt(slotPoint(best))) {
-        keyWait = 10;
+        keyWait = 5;
         // The weapon is not where it was: look through the hotbar again.
         if (++switchTries > 3) {
             switchTries = 0;
@@ -563,12 +563,15 @@ void runFlee(sdk::Player* player, const sdk::Vec3& eye, const Target* target) {
     switch (flee) {
     case Flee::Spear:
         if (holds(player, "spear", "spear")) nextFlee(Flee::Run);
-        else if (fleeTicks % 8 == 1) tapAt(slotPoint(spearSlot));
+        else if (fleeTicks % 5 == 1) tapAt(slotPoint(spearSlot));
         else if (fleeTicks > 24) nextFlee(Flee::Run);
         break;
     case Flee::Run:
         // A spear with Lunge throws the player forward with each jab.
-        if (holds(player, "spear", "spear") && missing < 25.0f && fleeTicks % 14 == 2) tapAt(AttackButton);
+        if (holds(player, "spear", "spear")) {
+            wantJump = fleeTicks % 12 >= 1 && fleeTicks % 12 <= 2;
+            if (missing < 25.0f && fleeTicks % 12 == 4) tapAt(AttackButton);
+        }
         if (far >= 12.0f || fleeTicks > 60) {
             if (foodSlot() >= 0) nextFlee(Flee::Apple);
             else endFlee(100);
@@ -576,7 +579,7 @@ void runFlee(sdk::Player* player, const sdk::Vec3& eye, const Target* target) {
         break;
     case Flee::Apple:
         if (eatsCarrot() ? holds(player, "carrot", "Carrot") : holds(player, "apple", "Apple")) nextFlee(Flee::Eat);
-        else if (fleeTicks % 8 == 1) tapAt(slotPoint(foodSlot()));
+        else if (fleeTicks % 5 == 1) tapAt(slotPoint(foodSlot()));
         else if (fleeTicks > 30) endFlee(100);
         break;
     case Flee::Eat:
@@ -691,7 +694,7 @@ void runAct(sdk::Player* player, const sdk::Vec3& eye, const Target& target, int
             int* const gone[] = {nullptr, &bowSlot, &crossbowSlot, &tridentSlot, &pearlSlot, &webSlot};
             *gone[static_cast<int>(act)] = -1;
             endAct(rest);
-        } else if (actTicks % 8 == 1) {
+        } else if (actTicks % 5 == 1) {
             tapAt(slotPoint(actSlot()));
         }
         return;
@@ -763,7 +766,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
     ++comboTicks;
     const float flatX = target.aim.x - eye.x, flatZ = target.aim.z - eye.z;
     const float flat = std::sqrt(flatX * flatX + flatZ * flatZ);
-    const int rest = difficulty == 2 ? 50 : 140;
+    const int rest = difficulty == 2 ? 15 : 60;
     // A step that takes far too long means something went wrong: give up and look again.
     if (comboTicks > 120) {
         endCombo(rest);
@@ -776,11 +779,11 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
     switch (combo) {
     case Combo::PickWind:
         if (holds(player, "wind_charge", "windCharge")) nextStep(Combo::Retreat);
-        else if (comboTicks % 8 == 1) tapAt(slotPoint(windSlot));
+        else if (comboTicks % 5 == 1) tapAt(slotPoint(windSlot));
         break;
     case Combo::Retreat: {
         // Run away from the target first, so it cannot knock us off the move.
-        if (flat >= 4.5f || comboTicks > 30) {
+        if (flat >= 3.5f || comboTicks > 16) {
             nextStep(Combo::LookDown);
             break;
         }
@@ -847,7 +850,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
     }
     case Combo::Bounce:
         turnToward(player, eye, target.aim, 180.0f);
-        if (comboTicks >= 4) {
+        if (comboTicks >= 2) {
             // Straight back up with the elytra, again and again while there are rockets.
             if (difficulty > 0 && elytraSlot >= 0 && rocketSlot >= 0 && flights < MaxFlights) {
                 ++flights;
@@ -861,7 +864,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
     case Combo::PickSpear:
         turnToward(player, eye, target.aim, 180.0f);
         if (holds(player, "spear", "spear")) nextStep(Combo::Lunge);
-        else if (comboTicks % 8 == 1) tapAt(slotPoint(spearSlot));
+        else if (comboTicks % 5 == 1) tapAt(slotPoint(spearSlot));
         else if (comboTicks > 20) nextStep(Combo::PickMace);
         break;
     case Combo::Lunge:
@@ -878,7 +881,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
             nextStep(Combo::Glide);
         } else if (holds(player, "elytra", "elytra")) {
             if (tapAt(UseButton)) nextStep(Combo::Wear);
-        } else if (comboTicks % 8 == 1) {
+        } else if (comboTicks % 5 == 1) {
             tapAt(slotPoint(elytraSlot));
         } else if (comboTicks > 30) {
             nextStep(Combo::Air);
@@ -909,12 +912,12 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         const sdk::Vec3 up{eye.x + flatX * near, eye.y + 4.0f, eye.z + flatZ * near};
         turnToward(player, eye, up, 180.0f);
         if (combo == Combo::Climb) {
-            const float high = difficulty == 2 ? 30.0f : 22.0f;
+            const float high = difficulty == 2 ? 15.0f : 13.0f;
             if (eye.y - target.aim.y >= high || comboTicks >= 50) nextStep(Combo::PickChest);
             else if (comboTicks % 10 == 0) tapAt(UseButton);  // another rocket
         } else if (holds(player, "firework", "firework")) {
             if (comboTicks >= 2 && player->rotation().x < -55.0f && tapAt(UseButton)) nextStep(Combo::Climb);
-        } else if (comboTicks % 8 == 0) {
+        } else if (comboTicks % 5 == 0) {
             tapAt(slotPoint(rocketSlot));
         }
         if (combo == Combo::Rocket && comboTicks > 30) endCombo(rest);
@@ -924,7 +927,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         turnToward(player, eye, target.aim, 180.0f);
         if (holds(player, "chestplate", "chestplate")) {
             if (tapAt(UseButton)) nextStep(Combo::Unwear);
-        } else if (comboTicks % 8 == 1) {
+        } else if (comboTicks % 5 == 1) {
             tapAt(slotPoint(elytraSlot));
         }
         break;
@@ -933,16 +936,16 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         if (holds(player, "elytra", "elytra")) {
             wearingElytra = false;
             nextStep(diving ? Combo::PickMace : Combo::Hover);
-        } else if (comboTicks % 8 == 0) {
+        } else if (comboTicks % 5 == 0) {
             tapAt(UseButton);
         }
         break;
     case Combo::Hover:
         // At the top with the chestplate on: line up on the target, then dive.
         turnToward(player, eye, target.aim, 180.0f);
-        if (eye.y - target.aim.y < 14.0f) {
+        if (eye.y - target.aim.y < 9.0f) {
             nextStep(Combo::PickMace);  // not high enough for a dive
-        } else if (comboTicks >= 8 || rise < 0.0f) {
+        } else if (comboTicks >= 3 || rise < 0.0f) {
             diving = true;
             nextStep(Combo::PickElytra);
         }
@@ -951,7 +954,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         turnToward(player, eye, target.aim, 180.0f);
         // Change back early enough: the two taps take a few ticks of falling.
         const float speed = rise < 0.0f ? -rise : 0.0f;
-        if (eye.y - target.aim.y < 9.0f + speed * 8.0f || target.distance < 10.0f || comboTicks > 60) {
+        if (eye.y - target.aim.y < 6.0f + speed * 6.0f || target.distance < 7.0f || comboTicks > 40) {
             nextStep(Combo::PickChest);
         }
         break;
