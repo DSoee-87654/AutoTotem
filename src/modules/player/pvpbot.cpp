@@ -261,6 +261,7 @@ int comboTicks = 0;   // time spent in the current step
 int comboPause = 60;  // ticks before the next mace move
 int smashes = 0;
 int flights = 0;       // elytra flights in this mace move
+const void* locked = nullptr;  // the one target of the current mace move
 bool diving = false;   // past the top of the flight, coming down on the target
 float rise = 0.0f;     // blocks moved up in the last tick
 int damagedBefore = 0;  // to see whether a swing of this dive landed
@@ -823,7 +824,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
     case Combo::Air: {
         const float missing = turnToward(player, eye, target.aim, 180.0f);
         wantForward = flat > 1.8f;
-        if (spearSlot >= 0 && !lunged && flat > 5.0f && eye.y - target.aim.y > 5.0f) {
+        if (spearSlot >= 0 && !lunged && flat > 9.0f && eye.y - target.aim.y > 5.0f) {
             nextStep(Combo::PickSpear);
             break;
         }
@@ -951,10 +952,19 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         }
         break;
     case Combo::Dive: {
-        turnToward(player, eye, target.aim, 180.0f);
-        // Change back early enough: the two taps take a few ticks of falling.
+        // Far away: hold a shallow glide towards it. Only drop once nearly above it.
+        const float height = eye.y - target.aim.y;
         const float speed = rise < 0.0f ? -rise : 0.0f;
-        if (eye.y - target.aim.y < 6.0f + speed * 6.0f || target.distance < 7.0f || comboTicks > 40) {
+        sdk::Vec3 goal = target.aim;
+        if (flat > 6.0f) goal.y = std::max(target.aim.y, eye.y - flat * 0.3f);
+        turnToward(player, eye, goal, 180.0f);
+        if (flat < 5.0f && (height < 6.0f + speed * 6.0f || target.distance < 7.0f)) {
+            nextStep(Combo::PickChest);
+        } else if (height < 5.0f && flat > 8.0f && flights < MaxFlights) {
+            ++flights;  // too low to reach it: another rocket
+            diving = false;
+            nextStep(Combo::Rocket);
+        } else if (comboTicks > 100) {
             nextStep(Combo::PickChest);
         }
         break;
@@ -1160,6 +1170,13 @@ void PvpBotModule::tick(sdk::Player* player) {
             static_cast<sdk::Player*>(t.actor)->name() != aggressor)) continue;
         if (!best || t.distance < best->distance) best = &t;
     }
+    // In the middle of a mace move another mob coming nearer must not steal the aim.
+    if (combo != Combo::None) {
+        for (const auto& t : near) {
+            if (t.actor == locked) best = &t;
+        }
+        if (best) locked = best->actor;
+    }
 
     char line[160];
     const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
@@ -1274,6 +1291,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     // Start the mace move when close, standing, and both the mace and wind charges are there.
     if (combo == Combo::None && comboPause == 0 && m_difficulty > 0 && maceSlot >= 0 && windSlot >= 0 &&
         stillTicks > 2 && best->distance < 6.0f) {
+        locked = best->actor;
         nextStep(Combo::PickWind);
     }
     if (combo != Combo::None) {
