@@ -2,6 +2,7 @@
 
 #include <android/log.h>
 #include <atomic>
+#include <chrono>
 #include <initializer_list>
 #include <thread>
 #include <unistd.h>
@@ -17,6 +18,33 @@ jmethodID menuOpen = nullptr;
 jmethodID pauseOpen = nullptr;
 std::atomic_bool working{false};
 std::atomic_bool refused{false};
+// A tap that Android never answers would hold every later tap back for ever.
+std::atomic_llong startedAt{0};
+std::atomic_uint current{0};  // the tap that is allowed to clear "working"
+std::atomic_int hung{0};
+constexpr long long HungAfterMs = 1500;
+constexpr int MostHung = 20;
+
+long long nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void finished(unsigned turn) {
+    if (turn == current.load()) working = false;
+}
+
+// Takes the turn for a new tap, giving up on one that has hung.
+bool claim(unsigned& turn) {
+    if (working.exchange(true)) {
+        if (nowMs() - startedAt.load() < HungAfterMs || hung.load() >= MostHung) return false;
+        ++hung;
+        __android_log_print(ANDROID_LOG_INFO, "PvpBot", "a tap hung, carrying on without it");
+    }
+    startedAt = nowMs();
+    turn = ++current;
+    return true;
+}
 
 constexpr jint ActionDown = 0;
 constexpr jint ActionUp = 1;
@@ -37,7 +65,7 @@ bool onGameScreen(JNIEnv* env) {
 
 // Instrumentation may touch the app's own window, but not from the app's main thread,
 // so each tap runs on its own short-lived thread.
-void send(float x, float y, int holdMs) {
+void send(float x, float y, int holdMs, unsigned turn) {
     JNIEnv* env = nullptr;
     bool ok = false;
     if (javaVm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
@@ -77,7 +105,7 @@ void send(float x, float y, int holdMs) {
     }
     refused = !ok;
     if (!ok) __android_log_print(ANDROID_LOG_INFO, "PvpBot", "tap was not sent");
-    working = false;
+    finished(turn);
 }
 
 }
@@ -98,13 +126,14 @@ void initialize(JavaVM* vm) {
 }
 
 bool press(float x, float y, int holdMs) {
-    if (!javaVm || working.exchange(true)) return false;
-    std::thread(send, x, y, holdMs).detach();
+    unsigned turn = 0;
+    if (!javaVm || !claim(turn)) return false;
+    std::thread(send, x, y, holdMs, turn).detach();
     return true;
 }
 
 // Not held back by the screen check: it is meant for the screen that is in front.
-void sendBack() {
+void sendBack(unsigned turn) {
     JNIEnv* env = nullptr;
     if (javaVm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
         jclass type = env->FindClass("android/app/Instrumentation");
@@ -117,17 +146,20 @@ void sendBack() {
         if (env->ExceptionCheck()) env->ExceptionClear();
         javaVm->DetachCurrentThread();
     }
-    working = false;
+    finished(turn);
 }
 
 bool back() {
-    if (!javaVm || working.exchange(true)) return false;
-    std::thread(sendBack).detach();
+    unsigned turn = 0;
+    if (!javaVm || !claim(turn)) return false;
+    std::thread(sendBack, turn).detach();
     return true;
 }
 
 bool busy() { return working; }
 
 bool failed() { return refused; }
+
+int stuck() { return hung; }
 
 }

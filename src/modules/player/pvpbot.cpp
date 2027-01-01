@@ -342,7 +342,10 @@ bool needRefill(const void* player, int& from, int& to) {
     return false;
 }
 
+int restarts = 0;  // how often everything started over, shown while looking through the hotbar
+
 void forgetPlayer() {
+    ++restarts;
     lastHurt = 0;
     calibration = {};
     keyWait = 0;
@@ -1294,7 +1297,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.24 BAG: new totem" : "BOT 0.24 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.25 BAG: new totem" : "BOT 0.25 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1409,8 +1412,9 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (combo == Combo::None && !equip(player, smash, weapon)) {
-        std::snprintf(line, sizeof line, "BOT: checking your hotbar %d/9, do not touch%s", scanSlot + 1,
-                      tap::failed() ? " | taps REFUSED" : "");
+        std::snprintf(line, sizeof line, "BOT 0.25: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
+                      echoTaps.load(), tap::stuck(), tap::busy() ? " busy" : "", tap::failed() ? " REFUSED" : "",
+                      restarts);
         show(line, 0xFF00FF00U);
         return;
     }
@@ -1447,7 +1451,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on", "dive at it"};
-        std::snprintf(line, sizeof line, "BOT 0.24 MACE: %s | smash %d | taps %d real %d",
+        std::snprintf(line, sizeof line, "BOT 0.25 MACE: %s | smash %d | taps %d real %d",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged);
         show(line, 0xFF00FFFFU);
         return;
@@ -1498,7 +1502,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.24 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.25 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "");
     show(line, 0xFF00FF00U);

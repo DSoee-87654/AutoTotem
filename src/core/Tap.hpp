@@ -18,4 +18,7 @@ bool back();
 // Set when Android refused a tap.
 bool failed();
 
+// How many taps Android never answered.
+int stuck();
+
 }
