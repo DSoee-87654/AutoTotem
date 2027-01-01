@@ -439,6 +439,59 @@ void readTouches() {
 
 Choice slots[9];
 
+// Notes what one hotbar slot holds.
+void learn(const void* stack, int slot) {
+    slots[slot] = rate(stack, slot, false);
+    const auto& items = core::InventoryAccess::get();
+    const auto has = [&](const char* part) { return stack && items.countStack(stack, part) > 0; };
+    if (slots[slot].weapon == Weapon::Mace) maceSlot = slot;
+    if (has("wind_charge") || has("windCharge")) windSlot = slot;
+    if (has("ender_pearl") || has("enderPearl")) pearlSlot = slot;
+    if (has("elytra")) {
+        elytraSlot = slot;
+        wearingElytra = false;
+    } else if (has("chestplate") && elytraSlot < 0) {
+        elytraSlot = slot;
+        wearingElytra = true;
+    }
+    if (has("firework") && !has("harge")) rocketSlot = slot;
+    if (slots[slot].weapon == Weapon::Spear) spearSlot = slot;
+    if (has("apple") || has("Apple")) appleSlot = slot;
+    if ((has("carrot") || has("Carrot")) && !has("tick") && !has("Stick")) carrotSlot = slot;
+    if (has("crossbow")) crossbowSlot = slot;
+    else if (has("bow") && !has("bowl")) bowSlot = slot;
+    if (has("trident")) tridentSlot = slot;
+    if (has("web")) webSlot = slot;
+    for (int i = 0; i < 5; ++i) {
+        if (has(HomeItems[i])) homes[i] = slot;
+        else if (homes[i] == slot && !emptyStack(stack)) homes[i] = -1;
+    }
+}
+
+void forgetSlots() {
+    maceSlot = windSlot = pearlSlot = elytraSlot = rocketSlot = spearSlot = appleSlot = carrotSlot = -1;
+    bowSlot = crossbowSlot = tridentSlot = webSlot = -1;
+}
+
+// Reads the whole hotbar straight from the inventory, without touching the screen.
+// False when the inventory cannot be read, then the slots are tapped one by one instead.
+bool readHotbar(const void* player) {
+    bool any = false;
+    for (int slot = 0; slot < 9; ++slot) {
+        const void* stack = bagStack(player, slot);
+        if (!stack) return false;
+        any = any || !emptyStack(stack);
+    }
+    if (!any) return false;
+    forgetSlots();
+    for (int slot = 0; slot < 9; ++slot) {
+        const void* stack = bagStack(player, slot);
+        slots[slot] = {};
+        learn(emptyStack(stack) ? nullptr : stack, slot);
+    }
+    return true;
+}
+
 // Looks through the hotbar by tapping each slot, then keeps the best weapon in the hand.
 // Returns false while still looking. "weapon" is what the hand holds now.
 bool equip(sdk::Player* player, bool smash, Weapon& weapon) {
@@ -446,37 +499,17 @@ bool equip(sdk::Player* player, bool smash, Weapon& weapon) {
     Choice now = held ? rate(held, -1, smash) : Choice{};
     weapon = now.weapon;
     if (scanSlot < 9) {
-        if (scanSlot == 0 && scanWait == 0) maceSlot = windSlot = pearlSlot = elytraSlot = rocketSlot = spearSlot = appleSlot = carrotSlot = -1;
-        if (scanSlot == 0 && scanWait == 0) bowSlot = crossbowSlot = tridentSlot = webSlot = -1;
+        if (scanSlot == 0 && scanWait == 0) {
+            if (readHotbar(player)) {
+                scanSlot = 9;
+                return false;  // everything is known, carry on next tick
+            }
+            forgetSlots();
+        }
         if (scanWait == 0) {
             if (tapAt(slotPoint(scanSlot))) scanWait = 7;
         } else if (--scanWait == 0) {
-            const void* stack = carriedItem(player);
-            slots[scanSlot] = rate(stack, scanSlot, false);
-            const auto& items = core::InventoryAccess::get();
-            const auto has = [&](const char* part) { return stack && items.countStack(stack, part) > 0; };
-            if (slots[scanSlot].weapon == Weapon::Mace) maceSlot = scanSlot;
-            if (has("wind_charge") || has("windCharge")) windSlot = scanSlot;
-            if (has("ender_pearl") || has("enderPearl")) pearlSlot = scanSlot;
-            if (has("elytra")) {
-                elytraSlot = scanSlot;
-                wearingElytra = false;
-            } else if (has("chestplate") && elytraSlot < 0) {
-                elytraSlot = scanSlot;
-                wearingElytra = true;
-            }
-            if (has("firework") && !has("harge")) rocketSlot = scanSlot;
-            if (slots[scanSlot].weapon == Weapon::Spear) spearSlot = scanSlot;
-            if (has("apple") || has("Apple")) appleSlot = scanSlot;
-            if ((has("carrot") || has("Carrot")) && !has("tick") && !has("Stick")) carrotSlot = scanSlot;
-            if (has("crossbow")) crossbowSlot = scanSlot;
-            else if (has("bow") && !has("bowl")) bowSlot = scanSlot;
-            if (has("trident")) tridentSlot = scanSlot;
-            if (has("web")) webSlot = scanSlot;
-            for (int i = 0; i < 5; ++i) {
-                if (has(HomeItems[i])) homes[i] = scanSlot;
-                else if (homes[i] == scanSlot && !emptyStack(stack)) homes[i] = -1;
-            }
+            learn(carriedItem(player), scanSlot);
             ++scanSlot;
         }
         return false;
@@ -1297,7 +1330,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.25 BAG: new totem" : "BOT 0.25 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.26 BAG: new totem" : "BOT 0.26 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1412,7 +1445,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (combo == Combo::None && !equip(player, smash, weapon)) {
-        std::snprintf(line, sizeof line, "BOT 0.25: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
+        std::snprintf(line, sizeof line, "BOT 0.26: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
                       echoTaps.load(), tap::stuck(), tap::busy() ? " busy" : "", tap::failed() ? " REFUSED" : "",
                       restarts);
         show(line, 0xFF00FF00U);
@@ -1425,7 +1458,8 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (!calibrate(player)) {
-        show("BOT ON: learning to turn... do not touch the screen", 0xFF00FF00U);
+        std::snprintf(line, sizeof line, "BOT 0.26 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
+        show(line, 0xFF00FF00U);
         return;
     }
 
@@ -1451,7 +1485,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on", "dive at it"};
-        std::snprintf(line, sizeof line, "BOT 0.25 MACE: %s | smash %d | taps %d real %d",
+        std::snprintf(line, sizeof line, "BOT 0.26 MACE: %s | smash %d | taps %d real %d",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged);
         show(line, 0xFF00FFFFU);
         return;
@@ -1502,7 +1536,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.25 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.26 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "");
     show(line, 0xFF00FF00U);
