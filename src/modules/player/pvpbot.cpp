@@ -819,7 +819,9 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         break;
     case Combo::PickMace:
         wantJump = comboTicks <= 2;
-        if (comboTicks >= 2 && tapAt(slotPoint(maceSlot))) nextStep(Combo::Air);
+        if (holds(player, "mace", "mace")) nextStep(Combo::Air);
+        else if (comboTicks % 4 == 2) tapAt(slotPoint(maceSlot));
+        else if (comboTicks > 24) nextStep(Combo::Air);
         break;
     case Combo::Air: {
         const float missing = turnToward(player, eye, target.aim, 180.0f);
@@ -829,16 +831,18 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
             break;
         }
         const bool aimed = (flat < 1.0f || missing < 30.0f) && pitchError(player, eye, target.aim) < 30.0f;
-        const bool dropping = falling && fallStartY - eye.y > 1.5f;
-        // Swing again and again on the way down: a fast fall passes the reach in an instant.
-        if (dropping && aimed && target.distance <= 4.0f && holds(player, "mace", "mace") && tapAt(AttackButton)) {
+        const bool maceInHand = holds(player, "mace", "mace");
+        if (!maceInHand && comboTicks % 4 == 1) tapAt(slotPoint(maceSlot));
+        // Swing again and again once in reach, falling or already on the ground.
+        if (aimed && target.distance <= 4.0f && maceInHand && tapAt(AttackButton)) {
             ++hits;
             ++swings;
             struck = target.actor;
             struckTicks = 12;
         }
         const bool landed = damaged > damagedBefore;
-        const bool down = comboTicks > 15 && stillTicks > 3;
+        // On the ground beside it, stay a moment to get the hit in.
+        const bool down = comboTicks > 15 && stillTicks > (target.distance < 5.0f ? 20 : 3);
         if (landed || down) {
             if (landed) ++smashes;
             damagedBefore = damaged;
@@ -892,8 +896,10 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         if (holds(player, "chestplate", "chestplate")) {
             wearingElytra = true;
             nextStep(Combo::Glide);
-        } else if (comboTicks > 20) {
+        } else if (comboTicks > 40) {
             endCombo(rest);
+        } else if (comboTicks % 6 == 0 && holds(player, "elytra", "elytra")) {
+            tapAt(UseButton);
         }
         break;
     case Combo::Glide:
@@ -958,7 +964,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         sdk::Vec3 goal = target.aim;
         if (flat > 6.0f) goal.y = std::max(target.aim.y, eye.y - flat * 0.3f);
         turnToward(player, eye, goal, 180.0f);
-        if (flat < 5.0f && (height < 6.0f + speed * 6.0f || target.distance < 7.0f)) {
+        if (flat < 8.0f && (height < 9.0f + speed * 9.0f || target.distance < 12.0f)) {
             nextStep(Combo::PickChest);
         } else if (height < 5.0f && flat > 8.0f && flights < MaxFlights) {
             ++flights;  // too low to reach it: another rocket
