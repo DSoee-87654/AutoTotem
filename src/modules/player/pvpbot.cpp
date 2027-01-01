@@ -17,6 +17,7 @@
 #include <pl/Input.hpp>
 #include <pl/ModMenu.hpp>
 
+#include <bedrocktools/sdk/offsets/Inventory.hpp>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 
@@ -271,6 +272,76 @@ float comboStartY = 0.0f;
 float previousY = 0.0f;
 int stillTicks = 0;
 
+// The bag: opened with the "..." button to put a new totem in the off hand and to
+// bring used up items back to their hotbar slot.
+constexpr Point MoreButton{837.0f / 1280.0f, 555.0f / 592.0f};
+using SelectSlotFn = std::uint32_t (*)(void*, const std::string&, int);
+using OffhandFn = const void* (*)(const void*);
+SelectSlotFn selectSlot = nullptr;
+OffhandFn offhandOf = nullptr;
+std::atomic<void*> container{nullptr};  // the open inventory screen
+
+constexpr const char* HomeItems[] = {"wind_charge", "firework", "ender_pearl", "carrot", "apple"};
+int homes[] = {-1, -1, -1, -1, -1};  // the hotbar slot each of them was last seen in
+
+enum class Bag { None, Opening, Pick, Place, Close };
+Bag bag = Bag::None;
+int bagTicks = 0;
+int bagPause = 0;
+int bagFrom = -1;  // slot 0-35 of the player's inventory
+int bagTo = -1;    // hotbar slot, or -1 for the off hand
+
+const void* bagStack(const void* player, int slot) {
+    using namespace bedrocktools::sdk::offsets::Inventory;
+    const auto read = [](const void* object, std::size_t offset) {
+        return *reinterpret_cast<const std::uintptr_t*>(static_cast<const std::byte*>(object) + offset);
+    };
+    const auto proxy = reinterpret_cast<const void*>(read(player, PlayerInventory));
+    if (!proxy) return nullptr;
+    const auto inventory = reinterpret_cast<const void*>(read(proxy, PlayerInventoryContainer));
+    if (!inventory) return nullptr;
+    const auto begin = read(inventory, FillingContainerItems);
+    const auto end = read(inventory, FillingContainerItems + sizeof(void*));
+    if (!begin || end < begin || (end - begin) % ItemStackSize != 0) return nullptr;
+    if (slot >= static_cast<int>((end - begin) / ItemStackSize)) return nullptr;
+    return reinterpret_cast<const void*>(begin + slot * ItemStackSize);
+}
+
+bool emptyStack(const void* stack) {
+    using namespace bedrocktools::sdk::offsets::Inventory;
+    const auto* bytes = static_cast<const std::uint8_t*>(stack);
+    return !bytes || !bytes[ItemStackValid] || !bytes[ItemStackCount];
+}
+
+bool stackIs(const void* stack, const char* part) {
+    return stack && core::InventoryAccess::get().countStack(stack, part) > 0;
+}
+
+// The first slot from "first" on that holds the item, or -1.
+int findInBag(const void* player, const char* part, int first) {
+    for (int slot = first; slot < 36; ++slot) {
+        if (stackIs(bagStack(player, slot), part)) return slot;
+    }
+    return -1;
+}
+
+bool needTotem(const void* player) {
+    return offhandOf && !stackIs(offhandOf(player), "totem") && findInBag(player, "totem", 0) >= 0;
+}
+
+bool needRefill(const void* player, int& from, int& to) {
+    for (int i = 0; i < 5; ++i) {
+        if (homes[i] < 0 || !emptyStack(bagStack(player, homes[i]))) continue;
+        const int found = findInBag(player, HomeItems[i], 9);
+        if (found >= 0) {
+            from = found;
+            to = homes[i];
+            return true;
+        }
+    }
+    return false;
+}
+
 void forgetPlayer() {
     aggressor.clear();
     aggressorTicks = 0;
@@ -293,6 +364,8 @@ void forgetPlayer() {
     webPause = pearlPause = 0;
     movingActor = nullptr;
     wantStrafe = 0;
+    bag = Bag::None;
+    bagPause = 0;
     wantForward = wantBack = wantJump = false;
     wantStrafe = 0;
 }
@@ -399,6 +472,10 @@ bool equip(sdk::Player* player, bool smash, Weapon& weapon) {
             else if (has("bow") && !has("bowl")) bowSlot = scanSlot;
             if (has("trident")) tridentSlot = scanSlot;
             if (has("web")) webSlot = scanSlot;
+            for (int i = 0; i < 5; ++i) {
+                if (has(HomeItems[i])) homes[i] = scanSlot;
+                else if (homes[i] == scanSlot && !emptyStack(stack)) homes[i] = -1;
+            }
             ++scanSlot;
         }
         return false;
@@ -761,6 +838,63 @@ Act chooseAct(const sdk::Vec3& eye, const Target& target, int difficulty) {
     return Act::None;
 }
 
+void nextBag(Bag step) {
+    bag = step;
+    bagTicks = 0;
+}
+
+void runBag(const void* player) {
+    ++bagTicks;
+    void* screen = container.load();
+    switch (bag) {
+    case Bag::Opening:
+        if (screen && bagTicks > 4) {
+            nextBag(Bag::Pick);
+        } else if (!screen && bagTicks % 15 == 1) {
+            tapAt(MoreButton);
+        }
+        if (bag == Bag::Opening && bagTicks > 40) {
+            bag = Bag::None;  // the inventory did not open
+            bagPause = 600;
+        }
+        break;
+    case Bag::Pick:
+        if (!screen) {
+            nextBag(Bag::Close);
+        } else if (bagTicks >= 2) {
+            selectSlot(screen, bagFrom < 9 ? "hotbar_items" : "inventory_items", bagFrom < 9 ? bagFrom : bagFrom - 9);
+            nextBag(Bag::Place);
+        }
+        break;
+    case Bag::Place:
+        if (!screen) {
+            nextBag(Bag::Close);
+        } else if (bagTicks == 2) {
+            selectSlot(screen, bagTo < 0 ? "offhand_items" : "hotbar_items", bagTo < 0 ? 0 : bagTo);
+        } else if (bagTicks >= 6) {
+            const bool done = bagTo < 0 ? stackIs(offhandOf(player), "totem") : !emptyStack(bagStack(player, bagTo));
+            bagPause = done ? 10 : 600;
+            // Something else run out too: fetch it while the bag is open.
+            if (done && needRefill(player, bagFrom, bagTo)) nextBag(Bag::Pick);
+            else nextBag(Bag::Close);
+        }
+        break;
+    case Bag::Close:
+        if (screen && bagTicks % 12 == 1 && bagTicks < 30) {
+            tap::back();
+        } else if (!screen && bagTicks > 4) {
+            bag = Bag::None;
+            scanSlot = 0;  // look through the hotbar again
+            scanWait = 0;
+        } else if (bagTicks > 100) {
+            bag = Bag::None;
+        }
+        break;
+    case Bag::None:
+        break;
+    }
+}
+
 // Runs one tick of the mace move.
 void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, int difficulty) {
     ++comboTicks;
@@ -775,6 +909,14 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
             scanWait = 0;
         }
         return;
+    }
+    if (combo == Combo::PickElytra || combo == Combo::Wear || combo == Combo::Glide ||
+        combo == Combo::PickChest || combo == Combo::Unwear) {
+        const float yaw = player->rotation().y / 57.29578f;
+        const bool far = flat > 0.5f;
+        const sdk::Vec3 up{eye.x + (far ? flatX / flat : -std::sin(yaw)), eye.y + 4.0f,
+                           eye.z + (far ? flatZ / flat : std::cos(yaw))};
+        turnToward(player, eye, up, 180.0f);
     }
     switch (combo) {
     case Combo::PickWind:
@@ -931,7 +1073,6 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         break;
     }
     case Combo::PickChest:
-        turnToward(player, eye, target.aim, 180.0f);
         if (holds(player, "chestplate", "chestplate")) {
             if (tapAt(UseButton)) nextStep(Combo::Unwear);
         } else if (comboTicks % 5 == 1) {
@@ -939,7 +1080,6 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         }
         break;
     case Combo::Unwear:
-        turnToward(player, eye, target.aim, 180.0f);
         if (holds(player, "elytra", "elytra")) {
             wearingElytra = false;
             nextStep(Combo::PickMace);
@@ -994,6 +1134,14 @@ void PvpBotModule::onInit() {
             ++echoTaps;
         }
         return false;
+    });
+    selectSlot = reinterpret_cast<SelectSlotFn>(
+        memory::resolve(memory::SignatureId::ContainerScreenControllerOnContainerSlotSelected));
+    offhandOf = reinterpret_cast<OffhandFn>(memory::resolve(memory::SignatureId::ActorGetOffhandSlot));
+    events::bus().subscribe<events::ScreenStateEvent>([](auto& event) {
+        if (event.screen != events::ScreenKind::Container) return;
+        if (event.phase == events::ScreenPhase::Opened) container = event.controller;
+        else if (container.load() == event.controller) container = nullptr;
     });
     events::bus().subscribe<events::LocalPlayerPreTickEvent>([this](auto& event) { preTick(event.player); });
     events::bus().subscribe<events::LocalPlayerTickEvent>([this](auto& event) { tick(event.player); });
@@ -1082,6 +1230,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         comboPause = 60;
         flee = Flee::None;
         act = Act::None;
+        bag = Bag::None;
         lostTicks = 0;
         scanWait = 0;
         lastHurt = player->hurtTime();
@@ -1112,6 +1261,28 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (!level || !getActors || !isPlayer || !turnDelta || !carriedItem) {
         show("BOT: game version not supported", 0xFFFF5555U);
+        return;
+    }
+
+    if (bagPause > 0) --bagPause;
+    const bool onGround = stillTicks > 3;
+    if (bag == Bag::None && bagPause == 0 && onGround && selectSlot && offhandOf && scanSlot >= 9 &&
+        m_difficulty > 0 && !container.load()) {
+        if (needTotem(player)) {
+            // The totem popped: a new one comes before anything else.
+            bagFrom = findInBag(player, "totem", 0);
+            bagTo = -1;
+            combo = Combo::None;
+            act = Act::None;
+            flee = Flee::None;
+            nextBag(Bag::Opening);
+        } else if (combo == Combo::None && act == Act::None && flee == Flee::None && needRefill(player, bagFrom, bagTo)) {
+            nextBag(Bag::Opening);
+        }
+    }
+    if (bag != Bag::None) {
+        runBag(player);
+        show(bagTo < 0 ? "BOT 0.21 BAG: new totem" : "BOT 0.21 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1277,7 +1448,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on"};
-        std::snprintf(line, sizeof line, "BOT 0.20 MACE: %s | smash %d | taps %d real %d",
+        std::snprintf(line, sizeof line, "BOT 0.21 MACE: %s | smash %d | taps %d real %d",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged);
         show(line, 0xFF00FFFFU);
         return;
@@ -1328,7 +1499,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.20 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.21 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "");
     show(line, 0xFF00FF00U);

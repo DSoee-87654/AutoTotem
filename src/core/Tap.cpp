@@ -103,6 +103,29 @@ bool press(float x, float y, int holdMs) {
     return true;
 }
 
+// Not held back by the screen check: it is meant for the screen that is in front.
+void sendBack() {
+    JNIEnv* env = nullptr;
+    if (javaVm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+        jclass type = env->FindClass("android/app/Instrumentation");
+        jmethodID create = type ? env->GetMethodID(type, "<init>", "()V") : nullptr;
+        jmethodID key = type ? env->GetMethodID(type, "sendKeyDownUpSync", "(I)V") : nullptr;
+        if (create && key && !env->ExceptionCheck()) {
+            jobject instrumentation = env->NewObject(type, create);
+            if (instrumentation) env->CallVoidMethod(instrumentation, key, static_cast<jint>(4));
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        javaVm->DetachCurrentThread();
+    }
+    working = false;
+}
+
+bool back() {
+    if (!javaVm || working.exchange(true)) return false;
+    std::thread(sendBack).detach();
+    return true;
+}
+
 bool busy() { return working; }
 
 bool failed() { return refused; }

@@ -12,6 +12,8 @@ void initialize(JavaVM* vm);
 bool press(float x, float y, int holdMs = 40);
 
 bool busy();
+// The Android back key, to close the inventory.
+bool back();
 
 // Set when Android refused a tap.
 bool failed();
