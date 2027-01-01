@@ -206,6 +206,7 @@ constexpr Point UseButton{867.0f / 1280.0f, 405.0f / 592.0f};
 
 // Set while frames are drawn, read by the game thread.
 std::atomic<int> screenWidth{0}, screenHeight{0};
+std::atomic<int> frames{0};  // pictures seen; none means the hearts cannot be read
 // Where the game reported our own last tap, written by the touch thread.
 std::atomic<float> echoX{0}, echoY{0};
 std::atomic<int> echoTaps{0};
@@ -414,6 +415,14 @@ Choice rate(const void* stack, int slot, bool smash) {
 }
 
 bool tapAt(const Point& part, int holdMs = 40) {
+    // The size normally comes with each picture. Without pictures, ask Android.
+    if (screenWidth.load() <= 0) {
+        int wide = 0, high = 0;
+        if (tap::screenSize(wide, high)) {
+            screenHeight = high;
+            screenWidth = wide;
+        }
+    }
     const float width = static_cast<float>(screenWidth.load());
     const float height = static_cast<float>(screenHeight.load());
     if (width <= 0.0f || height <= 0.0f) return false;
@@ -1161,6 +1170,7 @@ void PvpBotModule::onInit() {
     __android_log_print(ANDROID_LOG_INFO, "PvpBot", "server slots %d", tickSlotsHooked);
 
     events::bus().subscribe<events::FrameEvent>([](auto&) {
+        ++frames;
         EGLint width = 0, height = 0;
         const EGLDisplay display = eglGetCurrentDisplay();
         const EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
@@ -1330,7 +1340,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.26 BAG: new totem" : "BOT 0.26 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.27 BAG: new totem" : "BOT 0.27 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1362,7 +1372,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         if (best) locked = best->actor;
     }
 
-    char line[160];
+    char line[220];
     const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
     const bool smash = falling && fallStartY - eye.y > 3.0f;
     Weapon weapon = Weapon::Hand;
@@ -1445,7 +1455,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (combo == Combo::None && !equip(player, smash, weapon)) {
-        std::snprintf(line, sizeof line, "BOT 0.26: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
+        std::snprintf(line, sizeof line, "BOT 0.27: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
                       echoTaps.load(), tap::stuck(), tap::busy() ? " busy" : "", tap::failed() ? " REFUSED" : "",
                       restarts);
         show(line, 0xFF00FF00U);
@@ -1458,7 +1468,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (!calibrate(player)) {
-        std::snprintf(line, sizeof line, "BOT 0.26 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
+        std::snprintf(line, sizeof line, "BOT 0.27 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
         show(line, 0xFF00FF00U);
         return;
     }
@@ -1485,7 +1495,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on", "dive at it"};
-        std::snprintf(line, sizeof line, "BOT 0.26 MACE: %s | smash %d | taps %d real %d",
+        std::snprintf(line, sizeof line, "BOT 0.27 MACE: %s | smash %d | taps %d real %d",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged);
         show(line, 0xFF00FFFFU);
         return;
@@ -1536,9 +1546,10 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.26 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.27 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | screen %d frames %s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
-                  seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "");
+                  seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "",
+                  screenWidth.load(), frames.load() > 0 ? "yes" : "NO");
     show(line, 0xFF00FF00U);
 }
 

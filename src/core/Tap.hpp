@@ -11,6 +11,9 @@ void initialize(JavaVM* vm);
 // holdMs longer than a tap keeps the finger down, as for eating.
 bool press(float x, float y, int holdMs = 40);
 
+// The size of the screen as Android reports it, wider side first.
+bool screenSize(int& width, int& height);
+
 bool busy();
 // The Android back key, to close the inventory.
 bool back();

@@ -125,6 +125,48 @@ void initialize(JavaVM* vm) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
+// Asks Android for the size of the whole screen, held sideways.
+bool screenSize(int& width, int& height) {
+    if (!javaVm) return false;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (javaVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        if (javaVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
+        attached = true;
+    }
+    bool ok = false;
+    if (env->PushLocalFrame(16) == 0) {
+        jclass thread = env->FindClass("android/app/ActivityThread");
+        jmethodID current = thread ? env->GetStaticMethodID(thread, "currentApplication", "()Landroid/app/Application;") : nullptr;
+        jobject app = current ? env->CallStaticObjectMethod(thread, current) : nullptr;
+        jclass context = app && !env->ExceptionCheck() ? env->FindClass("android/content/Context") : nullptr;
+        jmethodID service = context ? env->GetMethodID(context, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
+        jobject displays = service ? env->CallObjectMethod(app, service, env->NewStringUTF("display")) : nullptr;
+        jclass manager = displays && !env->ExceptionCheck() ? env->FindClass("android/hardware/display/DisplayManager") : nullptr;
+        jmethodID get = manager ? env->GetMethodID(manager, "getDisplay", "(I)Landroid/view/Display;") : nullptr;
+        jobject display = get ? env->CallObjectMethod(displays, get, static_cast<jint>(0)) : nullptr;
+        jclass displayType = display && !env->ExceptionCheck() ? env->FindClass("android/view/Display") : nullptr;
+        jmethodID real = displayType ? env->GetMethodID(displayType, "getRealSize", "(Landroid/graphics/Point;)V") : nullptr;
+        jclass point = real ? env->FindClass("android/graphics/Point") : nullptr;
+        jmethodID create = point ? env->GetMethodID(point, "<init>", "()V") : nullptr;
+        jfieldID x = create ? env->GetFieldID(point, "x", "I") : nullptr;
+        jfieldID y = x ? env->GetFieldID(point, "y", "I") : nullptr;
+        jobject size = y ? env->NewObject(point, create) : nullptr;
+        if (size) env->CallVoidMethod(display, real, size);
+        if (size && !env->ExceptionCheck()) {
+            const int a = env->GetIntField(size, x), b = env->GetIntField(size, y);
+            width = a > b ? a : b;
+            height = a > b ? b : a;
+            ok = height > 0;
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->PopLocalFrame(nullptr);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attached) javaVm->DetachCurrentThread();
+    return ok;
+}
+
 bool press(float x, float y, int holdMs) {
     unsigned turn = 0;
     if (!javaVm || !claim(turn)) return false;
