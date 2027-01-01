@@ -906,8 +906,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         }
         return;
     }
-    if (combo == Combo::PickElytra || combo == Combo::Wear || combo == Combo::Glide ||
-        combo == Combo::PickChest || combo == Combo::Unwear) {
+    if (combo == Combo::PickElytra || combo == Combo::Wear || combo == Combo::Glide) {
         const float yaw = player->rotation().y / 57.29578f;
         const bool far = flat > 0.5f;
         const sdk::Vec3 up{eye.x + (far ? flatX / flat : -std::sin(yaw)), eye.y + 4.0f,
@@ -1069,6 +1068,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         break;
     }
     case Combo::PickChest:
+        turnToward(player, eye, target.aim, 180.0f);
         if (holds(player, "chestplate", "chestplate")) {
             if (tapAt(UseButton)) nextStep(Combo::Unwear);
         } else if (comboTicks % 5 == 1) {
@@ -1076,6 +1076,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         }
         break;
     case Combo::Unwear:
+        turnToward(player, eye, target.aim, 180.0f);
         if (holds(player, "elytra", "elytra")) {
             wearingElytra = false;
             nextStep(Combo::PickMace);
@@ -1277,7 +1278,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.22 BAG: new totem" : "BOT 0.22 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.23 BAG: new totem" : "BOT 0.23 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1430,7 +1431,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on"};
-        std::snprintf(line, sizeof line, "BOT 0.22 MACE: %s | smash %d | taps %d real %d",
+        std::snprintf(line, sizeof line, "BOT 0.23 MACE: %s | smash %d | taps %d real %d",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged);
         show(line, 0xFF00FFFFU);
         return;
@@ -1481,7 +1482,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.22 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.23 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "");
     show(line, 0xFF00FF00U);
