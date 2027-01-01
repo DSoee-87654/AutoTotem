@@ -156,8 +156,6 @@ constexpr float SearchRange = 32.0f;
 // Game thread state.
 const void* lastPlayer = nullptr;
 const void* lastLevel = nullptr;
-std::string aggressor;
-int aggressorTicks = 0;
 int lastHurt = 0;
 int cooldown = 0;
 int hits = 0;
@@ -343,8 +341,6 @@ bool needRefill(const void* player, int& from, int& to) {
 }
 
 void forgetPlayer() {
-    aggressor.clear();
-    aggressorTicks = 0;
     lastHurt = 0;
     calibration = {};
     keyWait = 0;
@@ -1252,7 +1248,6 @@ void PvpBotModule::tick(sdk::Player* player) {
     const int hurt = player->hurtTime();
     const bool wasHit = hurt > lastHurt;
     lastHurt = hurt;
-    if (aggressorTicks > 0 && --aggressorTicks == 0) aggressor.clear();
     if (cooldown > 0) --cooldown;
 
     if (!ownWorld()) {
@@ -1282,7 +1277,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.21 BAG: new totem" : "BOT 0.21 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.22 BAG: new totem" : "BOT 0.22 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1300,24 +1295,11 @@ void PvpBotModule::tick(sdk::Player* player) {
         near.push_back(target);
     }
 
-    // The game does not say who did the damage, so the closest player nearby is taken.
-    if (wasHit) {
-        const Target* closest = nullptr;
-        for (const auto& t : near) {
-            if (t.player && t.distance < 6.0f && (!closest || t.distance < closest->distance)) closest = &t;
-        }
-        if (closest) {
-            aggressor = static_cast<sdk::Player*>(closest->actor)->name();
-            aggressorTicks = 20 * 30;
-        }
-    }
-
     const Target* best = nullptr;
     for (const auto& t : near) {
-        // Another player is fought only after hitting you.
-        if (t.player && (aggressor.empty() ||
-            static_cast<sdk::Player*>(t.actor)->name() != aggressor)) continue;
-        if (!best || t.distance < best->distance) best = &t;
+        // Players only when switched on, and then before any mob.
+        if (t.player && !m_fightPlayers) continue;
+        if (!best || (t.player && !best->player) || (t.player == best->player && t.distance < best->distance)) best = &t;
     }
     // In the middle of a mace move another mob coming nearer must not steal the aim.
     if (combo != Combo::None) {
@@ -1448,7 +1430,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on"};
-        std::snprintf(line, sizeof line, "BOT 0.21 MACE: %s | smash %d | taps %d real %d",
+        std::snprintf(line, sizeof line, "BOT 0.22 MACE: %s | smash %d | taps %d real %d",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged);
         show(line, 0xFF00FFFFU);
         return;
@@ -1499,13 +1481,14 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.21 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.22 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "");
     show(line, 0xFF00FF00U);
 }
 
 void PvpBotModule::apply(std::string_view key, std::string_view value) {
+    if (key == "fightPlayers") m_fightPlayers = value == "true";
     if (key != "difficulty") return;
     const auto first = value.substr(0, value.find(','));
     for (int i = 0; i < 3; ++i) {
@@ -1515,16 +1498,18 @@ void PvpBotModule::apply(std::string_view key, std::string_view value) {
 
 bool PvpBotModule::onMenuConfigChanged(std::string_view key, std::string_view value) {
     apply(key, value);
-    return key == "difficulty";
+    return key == "difficulty" || key == "fightPlayers";
 }
 
 void PvpBotModule::loadConfig(const nlohmann::json& j) {
     Module::loadConfig(j);
     if (j.contains("difficulty")) apply("difficulty", j["difficulty"].get<std::string>());
+    if (j.contains("fightPlayers")) m_fightPlayers = j["fightPlayers"].get<bool>();
 }
 
 // A text with commas becomes a list in the menu: the current choice first, then all choices.
 void PvpBotModule::saveConfig(nlohmann::json& j) {
     Module::saveConfig(j);
     j["difficulty"] = std::string(DifficultyNames[m_difficulty.load()]) + ",Easy,Hard,Impossible";
+    j["fightPlayers"] = m_fightPlayers.load();
 }

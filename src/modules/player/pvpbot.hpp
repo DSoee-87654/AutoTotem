@@ -27,6 +27,7 @@ private:
 
     // Written by the menu thread, read by the game thread.
     std::atomic<int> m_difficulty{1};
+    std::atomic_bool m_fightPlayers{false};
     std::atomic_bool m_running{false};
     bool m_menuReady = false;
 };
