@@ -158,7 +158,7 @@ struct Level {
     float reach;        // blocks from the eyes to the target's box
 };
 constexpr Level Levels[] = {{22, 9.0f, 2.6f}, {10, 45.0f, 2.9f}, {8, 180.0f, 3.0f}};
-constexpr float SearchRange = 32.0f;
+constexpr float SearchRange = 96.0f;  // go after anyone the game has loaded
 
 // Game thread state.
 const void* lastPlayer = nullptr;
@@ -675,6 +675,27 @@ void nextFlee(Flee step) {
 void endFlee(int pause) {
     flee = Flee::None;
     fleePause = pause;
+}
+
+// Someone dropping from above, most likely with a mace.
+std::vector<std::pair<sdk::Actor*, float>> heights;  // how high everyone near was a tick ago
+int dodgeTicks = 0;
+sdk::Vec3 dodgeFrom{};
+
+void watchSky(const sdk::Vec3& eye, const std::vector<Target>& near) {
+    std::vector<std::pair<sdk::Actor*, float>> now;
+    for (const auto& t : near) {
+        const float x = t.aim.x - eye.x, z = t.aim.z - eye.z;
+        if (x * x + z * z > 12.0f * 12.0f) continue;
+        for (const auto& [actor, height] : heights) {
+            if (actor == t.actor && t.aim.y - eye.y > 2.5f && height - t.aim.y > 0.25f) {
+                dodgeTicks = 16;
+                dodgeFrom = t.aim;
+            }
+        }
+        now.emplace_back(t.actor, t.aim.y);
+    }
+    heights.swap(now);
 }
 
 // Runs one tick of running away and eating. "target" may be null when nothing is near.
@@ -1549,7 +1570,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.34 BAG: new totem" : "BOT 0.34 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.35 BAG: new totem" : "BOT 0.35 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1640,6 +1661,22 @@ void PvpBotModule::tick(sdk::Player* player) {
             flee = Flee::Apple;
         }
     }
+    // A mace on its way down: drop everything on the ground and sprint out from under it.
+    watchSky(eye, near);
+    const bool grounded = combo == Combo::None || combo == Combo::PickWind || combo == Combo::Retreat ||
+                          combo == Combo::LookDown;
+    if (dodgeTicks > 0 && grounded && !falling && m_difficulty > 0 && calibration.done) {
+        --dodgeTicks;
+        combo = Combo::None;
+        act = Act::None;
+        const sdk::Vec3 away{2.0f * eye.x - dodgeFrom.x, eye.y, 2.0f * eye.z - dodgeFrom.z};
+        wantForward = turnToward(player, eye, away, 180.0f) < 70.0f;
+        wantJump = dodgeTicks % 8 >= 6;
+        show("BOT 0.35 DODGE: mace coming", 0xFFFF8800U);
+        return;
+    }
+    if (dodgeTicks > 0) --dodgeTicks;
+
     if (flee != Flee::None) {
         act = Act::None;
         runFlee(player, eye, best);
@@ -1689,7 +1726,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (combo == Combo::None && !equip(player, smash, weapon)) {
-        std::snprintf(line, sizeof line, "BOT 0.34: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
+        std::snprintf(line, sizeof line, "BOT 0.35: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
                       echoTaps.load(), tap::stuck(), tap::busy() ? " busy" : "", tap::failed() ? " REFUSED" : "",
                       restarts);
         show(line, 0xFF00FF00U);
@@ -1702,7 +1739,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (!calibrate(player)) {
-        std::snprintf(line, sizeof line, "BOT 0.34 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
+        std::snprintf(line, sizeof line, "BOT 0.35 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
         show(line, 0xFF00FF00U);
         return;
     }
@@ -1729,7 +1766,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on", "dive at it"};
-        std::snprintf(line, sizeof line, "BOT 0.34 MACE: %s | smash %d | taps %d real %d | hp %d%s",
+        std::snprintf(line, sizeof line, "BOT 0.35 MACE: %s | smash %d | taps %d real %d | hp %d%s",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged, seen,
                       vitalsFromGame ? "" : " (screen)");
         show(line, 0xFF00FFFFU);
@@ -1781,7 +1818,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.34 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s%s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.35 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "",
                   vitalsFromGame ? "hp from game" : VitalStages[vitalStage], vitalsFromGame ? "" : vitalTrace);
