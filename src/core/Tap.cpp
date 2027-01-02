@@ -67,7 +67,10 @@ bool onGameScreen(JNIEnv* env) {
 
 // Instrumentation may touch the app's own window, but not from the app's main thread,
 // so each tap runs on its own short-lived thread.
-void send(float x, float y, int holdMs, unsigned turn, bool anyScreen) {
+// A second touch may follow the first on the same thread; none when its x is negative.
+constexpr useconds_t BetweenTaps = 60 * 1000;  // longer than one game tick
+
+void send(float x, float y, int holdMs, unsigned turn, bool anyScreen, float thenX, float thenY) {
     JNIEnv* env = nullptr;
     bool ok = false;
     if (javaVm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
@@ -84,6 +87,13 @@ void send(float x, float y, int holdMs, unsigned turn, bool anyScreen) {
             jmethodID sync = type ? env->GetMethodID(type, "sendPointerSync", "(Landroid/view/MotionEvent;)V") : nullptr;
             if (uptime && obtain && source && create && sync && !env->ExceptionCheck()) {
                 jobject instrumentation = env->NewObject(type, create);
+                for (int touch = 0; touch < (thenX < 0.0f ? 1 : 2); ++touch) {
+                if (touch == 1) {
+                    if (!ok) break;
+                    usleep(BetweenTaps);
+                    x = thenX;
+                    y = thenY;
+                }
                 const jlong down = env->CallStaticLongMethod(clock, uptime);
                 ok = instrumentation != nullptr;
                 for (const jint action : {ActionDown, ActionUp}) {
@@ -99,6 +109,7 @@ void send(float x, float y, int holdMs, unsigned turn, bool anyScreen) {
                     env->CallVoidMethod(event, source, Touchscreen);
                     env->CallVoidMethod(instrumentation, sync, event);
                     ok = !env->ExceptionCheck();
+                }
                 }
             }
         }
@@ -169,10 +180,17 @@ bool screenSize(int& width, int& height) {
     return ok;
 }
 
+bool pressThen(float x, float y, float thenX, float thenY, int holdMs) {
+    unsigned turn = 0;
+    if (!javaVm || !claim(turn, holdMs * 2 + 60)) return false;
+    std::thread(send, x, y, holdMs, turn, false, thenX, thenY).detach();
+    return true;
+}
+
 bool press(float x, float y, int holdMs, bool anyScreen) {
     unsigned turn = 0;
     if (!javaVm || !claim(turn, holdMs)) return false;
-    std::thread(send, x, y, holdMs, turn, anyScreen).detach();
+    std::thread(send, x, y, holdMs, turn, anyScreen, -1.0f, -1.0f).detach();
     return true;
 }
 
