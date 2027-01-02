@@ -773,24 +773,36 @@ struct AttributeBytes {
     unsigned char bytes[N];
 };
 
+// The player's attribute component lies at base + index * its size. The size is not known for
+// sure, so base and index are worked out from two made-up sizes.
+bool attributePlace(void* context, std::uintptr_t& base, std::size_t& index) {
+    const sdk::EntityStorageView storage(context);
+    const auto id = entt::type_hash<AttributesComponent>::value();
+    const auto one = reinterpret_cast<std::uintptr_t>(storage.component<AttributeBytes<8>>(id));
+    const auto two = reinterpret_cast<std::uintptr_t>(storage.component<AttributeBytes<16>>(id));
+    if (!one || two < one) return false;
+    index = (two - one) / 8;
+    base = one - index * 8;
+    return true;
+}
+
+// What the lists near the component look like, to be read off the screen when none fits.
+char vitalTrace[64] = "";
+
 // How far the last search got: 0 no component, 1 unreadable, 2 no list found, 3 found.
 int vitalStage = 0;
 
 // Fills health and hunger from the player's attributes. Each is left alone when not found.
-template <std::size_t N>
 bool readAttributes(void* context, float& health, float& food) {
-    const auto* component = sdk::EntityStorageView(context).component<AttributeBytes<N>>(
-        entt::type_hash<AttributesComponent>::value());
-    if (!component) return false;
-    std::uintptr_t words[12]{};
-    if (!peek(reinterpret_cast<std::uintptr_t>(component), words, sizeof words)) {
-        vitalStage = std::max(vitalStage, 1);
-        return false;
-    }
-    vitalStage = std::max(vitalStage, 2);
-    // Where the list was the last time, tried first so the search happens only once.
+    std::uintptr_t base = 0;
+    std::size_t index = 0;
+    if (!attributePlace(context, base, index)) return false;
+    vitalStage = std::max(vitalStage, 1);
+
+    // Where the list was the last time, so the search happens only once.
+    static std::size_t knownComponent = 0, knownSize = 0, knownPointer = 0;
     static int knownAt = -1;
-    static std::size_t knownSize = 0, knownPointer = 0;
+    std::uintptr_t words[12]{};
     const auto use = [&](int at, std::size_t size, std::size_t pointerAt) {
         const std::uintptr_t begin = words[at], end = words[at + 1];
         if (end <= begin || end - begin > 32768 || (end - begin) % size != 0) return false;
@@ -805,30 +817,48 @@ bool readAttributes(void* context, float& health, float& food) {
         }
         return health >= 0.0f;
     };
-    if (knownAt >= 0) return use(knownAt, knownSize, knownPointer);
-    // Searching is costly, so only once a second.
+    const auto load = [&](std::size_t component) {
+        return peek(base + index * component, words, sizeof words);
+    };
+    if (knownAt >= 0) return load(knownComponent) && use(knownAt, knownSize, knownPointer);
+    // Searching is costly, so only now and then.
     static int wait = 0;
     if (wait > 0) {
         --wait;
         return false;
     }
-    for (const int offset : {24, 16, 32, 8}) {
-        nameAt = offset;
-        for (int at = 0; at < 11; ++at) {
-            for (std::size_t size = 96; size <= 256; size += 8) {
-                for (const std::size_t pointerAt : {8u, 0u, 16u}) {
-                    if (!use(at, size, pointerAt)) continue;
-                    knownAt = at;
-                    knownSize = size;
-                    knownPointer = pointerAt;
-                    vitalStage = 3;
-                    return true;
+    for (std::size_t component = 48; component <= 176; component += 8) {
+        if (!load(component)) continue;
+        vitalStage = std::max(vitalStage, 2);
+        for (const int offset : {24, 16, 32, 8}) {
+            nameAt = offset;
+            for (int at = 0; at < 11; ++at) {
+                if (words[at + 1] <= words[at] || words[at + 1] - words[at] > 32768) continue;
+                for (std::size_t size = 96; size <= 256; size += 8) {
+                    for (const std::size_t pointerAt : {8u, 0u, 16u}) {
+                        if (!use(at, size, pointerAt)) continue;
+                        knownComponent = component;
+                        knownAt = at;
+                        knownSize = size;
+                        knownPointer = pointerAt;
+                        vitalStage = 3;
+                        return true;
+                    }
                 }
             }
         }
     }
+    // Nothing fits: note the lengths of what looks like lists at the most likely size.
+    if (load(88)) {
+        int used = std::snprintf(vitalTrace, sizeof vitalTrace, " i%zu", index);
+        for (int at = 0; at < 11 && used < 48; ++at) {
+            if (words[at + 1] <= words[at] || words[at + 1] - words[at] > 32768) continue;
+            used += std::snprintf(vitalTrace + used, sizeof vitalTrace - used, " %d:%zu", at,
+                                  static_cast<std::size_t>(words[at + 1] - words[at]));
+        }
+    }
     nameAt = 24;
-    wait = 60;
+    wait = 100;
     return false;
 }
 
@@ -839,8 +869,7 @@ constexpr const char* VitalStages[] = {"hp: none", "hp: locked", "hp: not found"
 void readVitals(sdk::Player* player) {
     void* context = player->entityContext();
     float health = -1.0f, food = -1.0f;
-    const bool found = readAttributes<88>(context, health, food) || readAttributes<80>(context, health, food) ||
-                       readAttributes<72>(context, health, food);
+    const bool found = readAttributes(context, health, food);
     vitalsFromGame = found;
     if (!found) return;
     // Whole hearts only, so nine points of health already count as low.
@@ -1097,6 +1126,7 @@ void runBag(const void* player) {
 }
 
 // Runs one tick of the mace move.
+bool boosted = false;     // the rocket for the way down has been used
 bool healNeeded = false;  // the hearts are low: finish safely and eat
 
 void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, int difficulty) {
@@ -1271,8 +1301,6 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
                 nextStep(Combo::Glide);
             } else if (comboTicks >= 8 || eye.y - target.aim.y >= 8.0f) {
                 nextStep(Combo::Dive);
-            } else if (comboTicks >= 2 && comboTicks % 3 == 2 && !holds(player, "chestplate", "chestplate")) {
-                tapAt(slotPoint(elytraSlot));  // ready in the hand before the top
             }
         } else if (holds(player, "firework", "firework")) {
             if (player->rotation().x < -50.0f && tapAt(UseButton)) nextStep(Combo::Climb);
@@ -1305,14 +1333,20 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         }
         break;
     case Combo::Dive: {
-        // Down to the mob with the elytra on, aimed a little over it so the ground is not hit.
-        const sdk::Vec3 over{target.aim.x, target.aim.y + 3.0f, target.aim.z};
-        turnToward(player, eye, over, 180.0f);
+        // Down to the mob fast with the elytra on, aimed a little over it so the ground is not hit.
+        const sdk::Vec3 over{target.aim.x, target.aim.y + 1.5f, target.aim.z};
+        const float missing = turnToward(player, eye, over, 180.0f);
+        if (comboTicks == 1) boosted = false;
+        // One more rocket, now pointing at the mob.
+        if (!boosted && missing < 25.0f && target.distance > 8.0f && holds(player, "firework", "firework")) {
+            boosted = tapAt(UseButton);
+            break;
+        }
         const bool ready = holds(player, "chestplate", "chestplate");
-        if (!ready && comboTicks % 3 == 1) tapAt(slotPoint(elytraSlot));
-        // Early enough that the change is done by the time the mob is reached.
-        const bool near = flat < 3.0f + speed * 4.0f && comboTicks >= 2;
-        const bool low = rise < 0.0f && eye.y - target.aim.y < 2.5f - rise * 4.0f;
+        if (!ready && comboTicks % 3 == 2) tapAt(slotPoint(elytraSlot));
+        // Change only when about to arrive.
+        const bool near = target.distance < 3.0f + speed * 3.0f;
+        const bool low = rise < 0.0f && eye.y - target.aim.y < 1.0f - rise * 2.0f;
         if (ready && (near || low || comboTicks > 60) && tapAt(UseButton)) nextStep(Combo::Unwear);
         else if (comboTicks > 90) nextStep(Combo::PickChest);
         break;
@@ -1515,7 +1549,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.33 BAG: new totem" : "BOT 0.33 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.34 BAG: new totem" : "BOT 0.34 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1547,7 +1581,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         if (best) locked = best->actor;
     }
 
-    char line[220];
+    char line[320];
     const char* const skillName = DifficultyNames[std::clamp(m_difficulty.load(), 0, 2)];
     const bool smash = falling && fallStartY - eye.y > 3.0f;
     Weapon weapon = Weapon::Hand;
@@ -1559,6 +1593,14 @@ void PvpBotModule::tick(sdk::Player* player) {
     static int hitsTaken = 0;
     if (wasHit) ++hitsTaken;
     if (seen >= 0) hitsTaken = 0;
+    static int sinceMeal = 0;
+    if (hunger < 0) ++sinceMeal;
+    else sinceMeal = 0;
+    if (sinceMeal > 20 * 90 && carrotSlot >= 0 && flee == Flee::None && fleePause == 0 && combo == Combo::None &&
+        act == Act::None && m_difficulty > 0 && scanSlot >= 9 && calibration.done) {
+        sinceMeal = 0;
+        startFlee(true);
+    }
     if (seen < 0 && hitsTaken >= 4 && flee == Flee::None && fleePause == 0 && combo == Combo::None &&
         act == Act::None && appleSlot >= 0 && m_difficulty > 0 && scanSlot >= 9 && calibration.done) {
         hitsTaken = 0;
@@ -1647,7 +1689,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (combo == Combo::None && !equip(player, smash, weapon)) {
-        std::snprintf(line, sizeof line, "BOT 0.33: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
+        std::snprintf(line, sizeof line, "BOT 0.34: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
                       echoTaps.load(), tap::stuck(), tap::busy() ? " busy" : "", tap::failed() ? " REFUSED" : "",
                       restarts);
         show(line, 0xFF00FF00U);
@@ -1660,7 +1702,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (!calibrate(player)) {
-        std::snprintf(line, sizeof line, "BOT 0.33 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
+        std::snprintf(line, sizeof line, "BOT 0.34 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
         show(line, 0xFF00FF00U);
         return;
     }
@@ -1687,7 +1729,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on", "dive at it"};
-        std::snprintf(line, sizeof line, "BOT 0.33 MACE: %s | smash %d | taps %d real %d | hp %d%s",
+        std::snprintf(line, sizeof line, "BOT 0.34 MACE: %s | smash %d | taps %d real %d | hp %d%s",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged, seen,
                       vitalsFromGame ? "" : " (screen)");
         show(line, 0xFF00FFFFU);
@@ -1739,10 +1781,10 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.33 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.34 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s%s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "",
-                  vitalsFromGame ? "hp from game" : VitalStages[vitalStage]);
+                  vitalsFromGame ? "hp from game" : VitalStages[vitalStage], vitalsFromGame ? "" : vitalTrace);
     show(line, 0xFF00FF00U);
 }
 
