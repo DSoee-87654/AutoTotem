@@ -19,6 +19,7 @@
 
 #include <bedrocktools/sdk/offsets/Inventory.hpp>
 #include <EGL/egl.h>
+#include <fcntl.h>
 #include <GLES3/gl3.h>
 
 #include <algorithm>
@@ -698,7 +699,7 @@ void runFlee(sdk::Player* player, const sdk::Vec3& eye, const Target* target) {
             wantJump = fleeTicks % 12 >= 1 && fleeTicks % 12 <= 2;
             if (missing < 25.0f && fleeTicks % 12 == 4) tapAt(AttackButton);
         }
-        if (far >= 12.0f || fleeTicks > 60) {
+        if (far >= 10.0f || fleeTicks > 40) {
             if (foodSlot() >= 0) nextFlee(Flee::Apple);
             else endFlee(100);
         }
@@ -729,16 +730,21 @@ bool peek(std::uintptr_t address, void* out, std::size_t size) {
     if (address < 0x10000) return false;
     iovec local{out, size};
     iovec remote{reinterpret_cast<void*>(address), size};
-    return syscall(__NR_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) == static_cast<long>(size);
+    if (syscall(__NR_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) == static_cast<long>(size)) return true;
+    // Some phones refuse that call; the process's own memory file does the same job.
+    static const int memory = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+    return memory >= 0 && pread64(memory, out, size, static_cast<off64_t>(address)) == static_cast<ssize_t>(size);
 }
 
+int nameAt = 24;  // where the name sits inside an attribute
+
 // The name of the attribute an instance belongs to, such as "minecraft:health".
-bool attributeName(std::uintptr_t instance, char (&name)[40]) {
+bool attributeName(std::uintptr_t instance, std::size_t pointerAt, char (&name)[40]) {
     std::uintptr_t attribute = 0;
     std::uint8_t text[24]{};
-    if (!peek(instance + 8, &attribute, sizeof attribute) || !peek(attribute + 24, text, sizeof text)) return false;
+    if (!peek(instance + pointerAt, &attribute, sizeof attribute) || !peek(attribute + nameAt, text, sizeof text)) return false;
     std::size_t length = text[0] >> 1;
-    std::uintptr_t from = attribute + 25;
+    std::uintptr_t from = (attribute & 0x00FFFFFFFFFFFFFFULL) + nameAt + 1;
     if (text[0] & 1) {  // a long text lives elsewhere
         std::memcpy(&length, text + 8, sizeof length);
         std::memcpy(&from, text + 16, sizeof from);
@@ -750,7 +756,7 @@ bool attributeName(std::uintptr_t instance, char (&name)[40]) {
 
 // The current value of an attribute that runs from 0 to 20.
 float attributeValue(std::uintptr_t instance, std::size_t size) {
-    float f[50]{};
+    float f[80]{};
     if (size > sizeof f || !peek(instance, f, size)) return -1.0f;
     // Default lowest, highest, value, then the same three as they are now.
     for (std::size_t i = 4; i + 6 <= size / 4; ++i) {
@@ -767,34 +773,67 @@ struct AttributeBytes {
     unsigned char bytes[N];
 };
 
+// How far the last search got: 0 no component, 1 unreadable, 2 no list found, 3 found.
+int vitalStage = 0;
+
 // Fills health and hunger from the player's attributes. Each is left alone when not found.
 template <std::size_t N>
 bool readAttributes(void* context, float& health, float& food) {
     const auto* component = sdk::EntityStorageView(context).component<AttributeBytes<N>>(
         entt::type_hash<AttributesComponent>::value());
     if (!component) return false;
-    std::uintptr_t words[10]{};
-    if (!peek(reinterpret_cast<std::uintptr_t>(component), words, sizeof words)) return false;
-    for (int at = 0; at < 8; ++at) {
+    std::uintptr_t words[12]{};
+    if (!peek(reinterpret_cast<std::uintptr_t>(component), words, sizeof words)) {
+        vitalStage = std::max(vitalStage, 1);
+        return false;
+    }
+    vitalStage = std::max(vitalStage, 2);
+    // Where the list was the last time, tried first so the search happens only once.
+    static int knownAt = -1;
+    static std::size_t knownSize = 0, knownPointer = 0;
+    const auto use = [&](int at, std::size_t size, std::size_t pointerAt) {
         const std::uintptr_t begin = words[at], end = words[at + 1];
-        if (end <= begin || end - begin > 16384) continue;
-        for (std::size_t size = 120; size <= 200; size += 8) {
-            const std::size_t count = (end - begin) / size;
-            char name[40];
-            if ((end - begin) % size != 0 || count < 3 || count > 64) continue;
-            if (!attributeName(begin, name) || !attributeName(begin + size, name)) continue;
-            for (std::size_t i = 0; i < count; ++i) {
-                if (!attributeName(begin + i * size, name)) continue;
-                if (std::strcmp(name, "minecraft:health") == 0) health = attributeValue(begin + i * size, size);
-                else if (std::strcmp(name, "minecraft:player.hunger") == 0) food = attributeValue(begin + i * size, size);
+        if (end <= begin || end - begin > 32768 || (end - begin) % size != 0) return false;
+        const std::size_t count = (end - begin) / size;
+        char name[40];
+        if (count < 3 || count > 64 || !attributeName(begin, pointerAt, name) ||
+            !attributeName(begin + size, pointerAt, name)) return false;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!attributeName(begin + i * size, pointerAt, name)) continue;
+            if (std::strcmp(name, "minecraft:health") == 0) health = attributeValue(begin + i * size, size);
+            else if (std::strcmp(name, "minecraft:player.hunger") == 0) food = attributeValue(begin + i * size, size);
+        }
+        return health >= 0.0f;
+    };
+    if (knownAt >= 0) return use(knownAt, knownSize, knownPointer);
+    // Searching is costly, so only once a second.
+    static int wait = 0;
+    if (wait > 0) {
+        --wait;
+        return false;
+    }
+    for (const int offset : {24, 16, 32, 8}) {
+        nameAt = offset;
+        for (int at = 0; at < 11; ++at) {
+            for (std::size_t size = 96; size <= 256; size += 8) {
+                for (const std::size_t pointerAt : {8u, 0u, 16u}) {
+                    if (!use(at, size, pointerAt)) continue;
+                    knownAt = at;
+                    knownSize = size;
+                    knownPointer = pointerAt;
+                    vitalStage = 3;
+                    return true;
+                }
             }
-            return health >= 0.0f;
         }
     }
+    nameAt = 24;
+    wait = 60;
     return false;
 }
 
 std::atomic_bool vitalsFromGame{false};
+constexpr const char* VitalStages[] = {"hp: none", "hp: locked", "hp: not found", "hp: lost"};
 
 // Hearts and drumsticks, each out of ten, as the game holds them.
 void readVitals(sdk::Player* player) {
@@ -995,7 +1034,7 @@ void runBag(const void* player) {
     void* screen = container.load();
     switch (bag) {
     case Bag::Opening:
-        if (screen && bagTicks > 4) {
+        if (screen && bagTicks > 2) {
             nextBag(Bag::Pick);
         } else if (!screen && bagTicks % 15 == 1) {
             tapAt(MoreButton);
@@ -1010,7 +1049,7 @@ void runBag(const void* player) {
         if (!screen) {
             nextBag(Bag::Close);
         } else if (!bagTapped) {
-            if (bagTicks >= 8) bagTapped = tapAt(bagPoint(bagFrom), 40, true);
+            if (bagTicks >= 3) bagTapped = tapAt(bagPoint(bagFrom), 40, true);
             if (bagTicks > 60) nextBag(Bag::Close);
         } else {
             nextBag(Bag::Place);
@@ -1020,9 +1059,9 @@ void runBag(const void* player) {
         if (!screen) {
             nextBag(Bag::Close);
         } else if (!bagTapped) {
-            if (bagTicks >= 5) bagTapped = tapAt(bagTo < 0 ? OffhandPoint : bagPoint(bagTo), 40, true);
+            if (bagTicks >= 2) bagTapped = tapAt(bagTo < 0 ? OffhandPoint : bagPoint(bagTo), 40, true);
             if (bagTicks > 60) nextBag(Bag::Close);
-        } else if (bagTicks >= 16) {
+        } else if (bagTicks >= 7) {
             const bool done = bagTo < 0 ? stackIs(offhandOf(player), "totem") : !emptyStack(bagStack(player, bagTo));
             bagPause = done ? 10 : 200;
             if (!done && ++bagTries < 3) {
@@ -1039,11 +1078,11 @@ void runBag(const void* player) {
         }
         break;
     case Bag::Close:
-        if (screen && bagTicks % 10 == 2 && bagTicks < 50) {
+        if (screen && bagTicks % 6 == 1 && bagTicks < 40) {
             // The cross first, the back key if that did not do it.
-            if (bagTicks < 10) tapAt(ClosePoint, 40, true);
+            if (bagTicks < 6) tapAt(ClosePoint, 40, true);
             else tap::back();
-        } else if (!screen && bagTicks > 4) {
+        } else if (!screen && bagTicks > 2) {
             bag = Bag::None;
             scanSlot = 0;  // look through the hotbar again
             scanWait = 0;
@@ -1137,10 +1176,10 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         if (!maceInHand && comboTicks % 3 == 1) tapAt(slotPoint(maceSlot));
         // A mace only smashes while falling: swing in the air on the way down, never on the way
         // up (the mob would shrug off the real hit) and not once on the ground.
-        const bool dropping = falling && fallStartY - eye.y > 1.6f;
+        const bool dropping = falling && fallStartY - eye.y > 1.5f;
         // A little before it is in reach, because the tap takes a moment to arrive.
-        const float reach = 4.0f + std::min(1.0f, -std::min(0.0f, rise));
-        if (dropping && aimed && target.distance <= reach && maceInHand && tapAt(AttackButton)) {
+        const float reach = 4.5f + std::min(1.0f, -std::min(0.0f, rise));
+        if (dropping && (aimed || target.distance < 2.5f) && target.distance <= reach && maceInHand && tapAt(AttackButton)) {
             ++hits;
             ++swings;
             struck = target.actor;
@@ -1248,7 +1287,6 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         turnToward(player, eye, target.aim, 180.0f);
         if (holds(player, "elytra", "elytra")) {
             wearingElytra = false;
-            fallStartY = eye.y;  // the fall that counts starts when the elytra comes off
             nextStep(Combo::PickMace);
         } else if (comboTicks % 5 == 0) {
             tapAt(UseButton);
@@ -1256,13 +1294,13 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         break;
     case Combo::Dive: {
         // Fly at a point over the mob, so there is still height left to fall from.
-        const sdk::Vec3 over{target.aim.x, target.aim.y + 6.0f, target.aim.z};
+        const sdk::Vec3 over{target.aim.x, target.aim.y + 3.5f, target.aim.z};
         turnToward(player, eye, over, 180.0f);
         // Take the chestplate into the hand on the way, so only one press is left at the end.
         const bool ready = holds(player, "chestplate", "chestplate");
         if (!ready && comboTicks % 4 == 1) tapAt(slotPoint(elytraSlot));
-        const bool near = flat < 3.0f + speed * 4.0f;
-        const bool low = rise < 0.0f && eye.y - target.aim.y < 5.0f - rise * 4.0f;
+        const bool near = flat < 2.5f + speed * 2.0f;
+        const bool low = rise < 0.0f && eye.y - target.aim.y < 1.5f - rise * 3.0f;
         if (ready && (near || low || comboTicks > 60) && tapAt(UseButton)) nextStep(Combo::Unwear);
         else if (comboTicks > 90) nextStep(Combo::PickChest);
         break;
@@ -1449,7 +1487,7 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     if (bagPause > 0) --bagPause;
     const bool onGround = stillTicks > 3;
-    if (bag == Bag::None && bagPause == 0 && onGround && offhandOf && scanSlot >= 9 &&
+    if (bag == Bag::None && bagPause == 0 && offhandOf && !wearingElytra && (onGround || needTotem(player)) && scanSlot >= 9 &&
         m_difficulty > 0 && !container.load()) {
         if (needTotem(player)) {
             // The totem popped: a new one comes before anything else.
@@ -1465,7 +1503,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.29 BAG: new totem" : "BOT 0.29 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.30 BAG: new totem" : "BOT 0.30 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1505,6 +1543,15 @@ void PvpBotModule::tick(sdk::Player* player) {
     if (fleePause > 0) --fleePause;
     readVitals(player);
     const int seen = hearts;
+    // Hearts unknown: after a few hits taken, assume it is time to eat.
+    static int hitsTaken = 0;
+    if (wasHit) ++hitsTaken;
+    if (seen >= 0) hitsTaken = 0;
+    if (seen < 0 && hitsTaken >= 4 && flee == Flee::None && fleePause == 0 && combo == Combo::None &&
+        act == Act::None && appleSlot >= 0 && m_difficulty > 0 && scanSlot >= 9 && calibration.done) {
+        hitsTaken = 0;
+        startFlee(false);
+    }
     lowTicks = seen >= 1 && seen <= LowHearts ? lowTicks + 1 : 0;
     if (flee == Flee::None && fleePause == 0 && lowTicks > 6 && scanSlot >= 9 && m_difficulty > 0 &&
         calibration.done) {
@@ -1581,7 +1628,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (combo == Combo::None && !equip(player, smash, weapon)) {
-        std::snprintf(line, sizeof line, "BOT 0.29: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
+        std::snprintf(line, sizeof line, "BOT 0.30: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
                       echoTaps.load(), tap::stuck(), tap::busy() ? " busy" : "", tap::failed() ? " REFUSED" : "",
                       restarts);
         show(line, 0xFF00FF00U);
@@ -1594,7 +1641,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (!calibrate(player)) {
-        std::snprintf(line, sizeof line, "BOT 0.29 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
+        std::snprintf(line, sizeof line, "BOT 0.30 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
         show(line, 0xFF00FF00U);
         return;
     }
@@ -1621,7 +1668,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on", "dive at it"};
-        std::snprintf(line, sizeof line, "BOT 0.29 MACE: %s | smash %d | taps %d real %d | hp %d%s",
+        std::snprintf(line, sizeof line, "BOT 0.30 MACE: %s | smash %d | taps %d real %d | hp %d%s",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged, seen,
                       vitalsFromGame ? "" : " (screen)");
         show(line, 0xFF00FFFFU);
@@ -1659,24 +1706,24 @@ void PvpBotModule::tick(sdk::Player* player) {
     if ((weapon == Weapon::Sword || weapon == Weapon::Mace) && m_difficulty > 0 && close && cooldown <= 3) wantJump = true;
     bool ready = cooldown == 0;
     if (weapon == Weapon::Mace && smash) ready = true;
-    const bool waitForCrit = wantJump && m_difficulty == 2 && !falling && cooldown == 0 && ++critWait < 12;
+    const bool waitForCrit = false;  // hits come as fast as a player taps
 
     if (ready && !waitForCrit &&
         weapon != Weapon::Spear && best->distance <= skill.reach && missing < 15.0f && tapAt(AttackButton)) {
         ++hits;
         struck = best->actor;
-        struckTicks = 9;
+        struckTicks = 9;  // the game says within this time whether it landed
         critWait = 0;
-        if (m_difficulty > 0) resetTicks = 3;
+        if (m_difficulty > 0 && hits % 5 == 0) resetTicks = 3;
         const int extra = weapon == Weapon::Axe ? 3 : weapon == Weapon::Mace ? 6 : 0;
-        cooldown = skill.hitDelay + extra;
+        cooldown = m_difficulty > 0 ? 1 : skill.hitDelay + extra;
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.29 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.30 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "",
-                  vitalsFromGame ? "hp from game" : frames.load() > 0 ? "hp from screen" : "NO hp");
+                  vitalsFromGame ? "hp from game" : VitalStages[vitalStage]);
     show(line, 0xFF00FF00U);
 }
 
