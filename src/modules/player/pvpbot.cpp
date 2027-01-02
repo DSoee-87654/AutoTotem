@@ -1256,15 +1256,15 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         break;
     case Combo::Rocket:
     case Combo::Climb: {
-        const float near = flat > 0.01f ? 1.0f / flat : 0.0f;
-        const sdk::Vec3 up{eye.x + flatX * near, eye.y + 4.0f, eye.z + flatZ * near};
+        const float lean = flat > 0.01f ? std::clamp(flat / 8.0f, 0.15f, 1.0f) / flat : 0.0f;
+        const sdk::Vec3 up{eye.x + flatX * lean, eye.y + 4.0f, eye.z + flatZ * lean};
         turnToward(player, eye, up, 180.0f);
         if (combo == Combo::Climb) {
             // No push from the rocket means the elytra did not open: jump once more.
             if (comboTicks == 6 && rise < 0.35f && !pressedAgain) {
                 pressedAgain = true;
                 nextStep(Combo::Glide);
-            } else if (comboTicks >= (difficulty == 2 ? 8 : 10) || eye.y - target.aim.y >= 12.0f) {
+            } else if (comboTicks >= 9 || eye.y - target.aim.y >= 9.0f) {
                 nextStep(Combo::Dive);
             }
         } else if (holds(player, "firework", "firework")) {
@@ -1294,13 +1294,13 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         break;
     case Combo::Dive: {
         // Fly at a point over the mob, so there is still height left to fall from.
-        const sdk::Vec3 over{target.aim.x, target.aim.y + 3.5f, target.aim.z};
+        const sdk::Vec3 over{target.aim.x, target.aim.y + 5.0f, target.aim.z};
         turnToward(player, eye, over, 180.0f);
         // Take the chestplate into the hand on the way, so only one press is left at the end.
         const bool ready = holds(player, "chestplate", "chestplate");
         if (!ready && comboTicks % 4 == 1) tapAt(slotPoint(elytraSlot));
         const bool near = flat < 2.5f + speed * 2.0f;
-        const bool low = rise < 0.0f && eye.y - target.aim.y < 1.5f - rise * 3.0f;
+        const bool low = rise < 0.0f && eye.y - target.aim.y < 5.0f - rise * 2.0f;
         if (ready && (near || low || comboTicks > 60) && tapAt(UseButton)) nextStep(Combo::Unwear);
         else if (comboTicks > 90) nextStep(Combo::PickChest);
         break;
@@ -1503,7 +1503,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.30 BAG: new totem" : "BOT 0.30 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.31 BAG: new totem" : "BOT 0.31 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1628,7 +1628,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (combo == Combo::None && !equip(player, smash, weapon)) {
-        std::snprintf(line, sizeof line, "BOT 0.30: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
+        std::snprintf(line, sizeof line, "BOT 0.31: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
                       echoTaps.load(), tap::stuck(), tap::busy() ? " busy" : "", tap::failed() ? " REFUSED" : "",
                       restarts);
         show(line, 0xFF00FF00U);
@@ -1641,7 +1641,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (!calibrate(player)) {
-        std::snprintf(line, sizeof line, "BOT 0.30 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
+        std::snprintf(line, sizeof line, "BOT 0.31 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
         show(line, 0xFF00FF00U);
         return;
     }
@@ -1668,7 +1668,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on", "dive at it"};
-        std::snprintf(line, sizeof line, "BOT 0.30 MACE: %s | smash %d | taps %d real %d | hp %d%s",
+        std::snprintf(line, sizeof line, "BOT 0.31 MACE: %s | smash %d | taps %d real %d | hp %d%s",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged, seen,
                       vitalsFromGame ? "" : " (screen)");
         show(line, 0xFF00FFFFU);
@@ -1720,7 +1720,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.30 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.31 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "",
                   vitalsFromGame ? "hp from game" : VitalStages[vitalStage]);
