@@ -34,8 +34,14 @@
 #include <span>
 #include <string>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <unistd.h>
 #include <vector>
+
+// The game's own name for this component; only the name matters here.
+struct AttributesComponent {};
 
 namespace {
 
@@ -414,7 +420,7 @@ Choice rate(const void* stack, int slot, bool smash) {
     return {slot, Weapon::Hand, 0};
 }
 
-bool tapAt(const Point& part, int holdMs = 40) {
+bool tapAt(const Point& part, int holdMs = 40, bool anyScreen = false) {
     // The size normally comes with each picture. Without pictures, ask Android.
     if (screenWidth.load() <= 0) {
         int wide = 0, high = 0;
@@ -427,7 +433,7 @@ bool tapAt(const Point& part, int holdMs = 40) {
     const float height = static_cast<float>(screenHeight.load());
     if (width <= 0.0f || height <= 0.0f) return false;
     const Point target{part.x * width + correction.x, part.y * height + correction.y};
-    if (!tap::press(target.x, target.y, holdMs)) return false;
+    if (!tap::press(target.x, target.y, holdMs, anyScreen)) return false;
     sentTap = target;
     return true;
 }
@@ -717,10 +723,95 @@ void runFlee(sdk::Player* player, const sdk::Vec3& eye, const Target* target) {
     }
 }
 
+// Reads game memory without ever crashing: false when the address is not readable.
+bool peek(std::uintptr_t address, void* out, std::size_t size) {
+    address &= 0x00FFFFFFFFFFFFFFULL;  // the top byte of a heap pointer is a tag
+    if (address < 0x10000) return false;
+    iovec local{out, size};
+    iovec remote{reinterpret_cast<void*>(address), size};
+    return syscall(__NR_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) == static_cast<long>(size);
+}
+
+// The name of the attribute an instance belongs to, such as "minecraft:health".
+bool attributeName(std::uintptr_t instance, char (&name)[40]) {
+    std::uintptr_t attribute = 0;
+    std::uint8_t text[24]{};
+    if (!peek(instance + 8, &attribute, sizeof attribute) || !peek(attribute + 24, text, sizeof text)) return false;
+    std::size_t length = text[0] >> 1;
+    std::uintptr_t from = attribute + 25;
+    if (text[0] & 1) {  // a long text lives elsewhere
+        std::memcpy(&length, text + 8, sizeof length);
+        std::memcpy(&from, text + 16, sizeof from);
+    }
+    if (length < 10 || length >= sizeof name || !peek(from, name, length)) return false;
+    name[length] = 0;
+    return std::strncmp(name, "minecraft:", 10) == 0;
+}
+
+// The current value of an attribute that runs from 0 to 20.
+float attributeValue(std::uintptr_t instance, std::size_t size) {
+    float f[50]{};
+    if (size > sizeof f || !peek(instance, f, size)) return -1.0f;
+    // Default lowest, highest, value, then the same three as they are now.
+    for (std::size_t i = 4; i + 6 <= size / 4; ++i) {
+        if (f[i] == 0.0f && f[i + 1] == 20.0f && f[i + 3] == 0.0f && f[i + 4] >= 1.0f && f[i + 4] <= 2048.0f &&
+            f[i + 5] >= 0.0f && f[i + 5] <= f[i + 4]) {
+            return f[i + 5];
+        }
+    }
+    return -1.0f;
+}
+
+template <std::size_t N>
+struct AttributeBytes {
+    unsigned char bytes[N];
+};
+
+// Fills health and hunger from the player's attributes. Each is left alone when not found.
+template <std::size_t N>
+bool readAttributes(void* context, float& health, float& food) {
+    const auto* component = sdk::EntityStorageView(context).component<AttributeBytes<N>>(
+        entt::type_hash<AttributesComponent>::value());
+    if (!component) return false;
+    std::uintptr_t words[10]{};
+    if (!peek(reinterpret_cast<std::uintptr_t>(component), words, sizeof words)) return false;
+    for (int at = 0; at < 8; ++at) {
+        const std::uintptr_t begin = words[at], end = words[at + 1];
+        if (end <= begin || end - begin > 16384) continue;
+        for (std::size_t size = 120; size <= 200; size += 8) {
+            const std::size_t count = (end - begin) / size;
+            char name[40];
+            if ((end - begin) % size != 0 || count < 3 || count > 64) continue;
+            if (!attributeName(begin, name) || !attributeName(begin + size, name)) continue;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (!attributeName(begin + i * size, name)) continue;
+                if (std::strcmp(name, "minecraft:health") == 0) health = attributeValue(begin + i * size, size);
+                else if (std::strcmp(name, "minecraft:player.hunger") == 0) food = attributeValue(begin + i * size, size);
+            }
+            return health >= 0.0f;
+        }
+    }
+    return false;
+}
+
+std::atomic_bool vitalsFromGame{false};
+
+// Hearts and drumsticks, each out of ten, as the game holds them.
+void readVitals(sdk::Player* player) {
+    void* context = player->entityContext();
+    float health = -1.0f, food = -1.0f;
+    const bool found = readAttributes<88>(context, health, food) || readAttributes<80>(context, health, food) ||
+                       readAttributes<72>(context, health, food);
+    vitalsFromGame = found;
+    if (!found) return;
+    hearts = health > 0.0f ? std::min(10, static_cast<int>(std::ceil(health / 2.0f))) : -1;
+    hunger = food >= 0.0f ? static_cast<int>(std::ceil(food / 2.0f)) : -1;
+}
+
 // Counts the red hearts in the picture that is about to be shown.
 void readHearts(int width, int height) {
     static int frame = 0;
-    if (++frame % 10 != 0) return;
+    if (++frame % 10 != 0 || vitalsFromGame) return;
     const int left = static_cast<int>(FirstHeart.x * width);
     const int span = static_cast<int>(HeartStep * 9.0f * width) + 1;
     const int row = height - 1 - static_cast<int>(FirstHeart.y * height);
@@ -881,7 +972,20 @@ Act chooseAct(const sdk::Vec3& eye, const Target& target, int difficulty) {
     return Act::None;
 }
 
+// Where things are on the open inventory, taken from a picture of it.
+Point bagPoint(int slot) {
+    const int column = slot < 9 ? slot : (slot - 9) % 9;
+    const float y = slot < 9 ? 817.0f : 589.0f + 72.0f * static_cast<float>((slot - 9) / 9);
+    return {(1181.0f + 72.0f * static_cast<float>(column)) / 2340.0f, y / 1080.0f};
+}
+constexpr Point OffhandPoint{1468.0f / 2340.0f, 487.0f / 1080.0f};
+constexpr Point ClosePoint{1766.0f / 2340.0f, 167.0f / 1080.0f};
+
+bool bagTapped = false;  // the tap of this step is on its way
+int bagTries = 0;
+
 void nextBag(Bag step) {
+    bagTapped = false;
     bag = step;
     bagTicks = 0;
 }
@@ -902,29 +1006,43 @@ void runBag(const void* player) {
         }
         break;
     case Bag::Pick:
+        // Touch the item, then touch where it belongs, as a finger would.
         if (!screen) {
             nextBag(Bag::Close);
-        } else if (bagTicks >= 2) {
-            selectSlot(screen, bagFrom < 9 ? "hotbar_items" : "inventory_items", bagFrom < 9 ? bagFrom : bagFrom - 9);
+        } else if (!bagTapped) {
+            if (bagTicks >= 8) bagTapped = tapAt(bagPoint(bagFrom), 40, true);
+            if (bagTicks > 60) nextBag(Bag::Close);
+        } else {
             nextBag(Bag::Place);
         }
         break;
     case Bag::Place:
         if (!screen) {
             nextBag(Bag::Close);
-        } else if (bagTicks == 2) {
-            selectSlot(screen, bagTo < 0 ? "offhand_items" : "hotbar_items", bagTo < 0 ? 0 : bagTo);
-        } else if (bagTicks >= 6) {
+        } else if (!bagTapped) {
+            if (bagTicks >= 5) bagTapped = tapAt(bagTo < 0 ? OffhandPoint : bagPoint(bagTo), 40, true);
+            if (bagTicks > 60) nextBag(Bag::Close);
+        } else if (bagTicks >= 16) {
             const bool done = bagTo < 0 ? stackIs(offhandOf(player), "totem") : !emptyStack(bagStack(player, bagTo));
-            bagPause = done ? 10 : 600;
-            // Something else run out too: fetch it while the bag is open.
-            if (done && needRefill(player, bagFrom, bagTo)) nextBag(Bag::Pick);
-            else nextBag(Bag::Close);
+            bagPause = done ? 10 : 200;
+            if (!done && ++bagTries < 3) {
+                bagPause = 10;
+                nextBag(Bag::Pick);
+            } else if (done && needRefill(player, bagFrom, bagTo)) {
+                // Something else run out too: fetch it while the bag is open.
+                bagTries = 0;
+                nextBag(Bag::Pick);
+            } else {
+                bagTries = 0;
+                nextBag(Bag::Close);
+            }
         }
         break;
     case Bag::Close:
-        if (screen && bagTicks % 12 == 1 && bagTicks < 30) {
-            tap::back();
+        if (screen && bagTicks % 10 == 2 && bagTicks < 50) {
+            // The cross first, the back key if that did not do it.
+            if (bagTicks < 10) tapAt(ClosePoint, 40, true);
+            else tap::back();
         } else if (!screen && bagTicks > 4) {
             bag = Bag::None;
             scanSlot = 0;  // look through the hotbar again
@@ -1324,7 +1442,7 @@ void PvpBotModule::tick(sdk::Player* player) {
 
     if (bagPause > 0) --bagPause;
     const bool onGround = stillTicks > 3;
-    if (bag == Bag::None && bagPause == 0 && onGround && selectSlot && offhandOf && scanSlot >= 9 &&
+    if (bag == Bag::None && bagPause == 0 && onGround && offhandOf && scanSlot >= 9 &&
         m_difficulty > 0 && !container.load()) {
         if (needTotem(player)) {
             // The totem popped: a new one comes before anything else.
@@ -1340,7 +1458,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.27 BAG: new totem" : "BOT 0.27 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.28 BAG: new totem" : "BOT 0.28 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1378,12 +1496,13 @@ void PvpBotModule::tick(sdk::Player* player) {
     Weapon weapon = Weapon::Hand;
 
     if (fleePause > 0) --fleePause;
+    readVitals(player);
     const int seen = hearts;
     lowTicks = seen >= 1 && seen <= LowHearts ? lowTicks + 1 : 0;
     if (flee == Flee::None && fleePause == 0 && lowTicks > 6 && scanSlot >= 9 && m_difficulty > 0 &&
         calibration.done) {
-        combo = Combo::None;
-        startFlee(false);
+        if (combo != Combo::None) endCombo(60);  // puts the chestplate back first
+        if (combo == Combo::None) startFlee(false);
     }
     // Nothing close and some hearts missing: eat before the next fight.
     if (flee == Flee::None && act == Act::None && combo == Combo::None && fleePause == 0 && scanSlot >= 9 &&
@@ -1455,7 +1574,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (combo == Combo::None && !equip(player, smash, weapon)) {
-        std::snprintf(line, sizeof line, "BOT 0.27: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
+        std::snprintf(line, sizeof line, "BOT 0.28: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
                       echoTaps.load(), tap::stuck(), tap::busy() ? " busy" : "", tap::failed() ? " REFUSED" : "",
                       restarts);
         show(line, 0xFF00FF00U);
@@ -1468,7 +1587,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (!calibrate(player)) {
-        std::snprintf(line, sizeof line, "BOT 0.27 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
+        std::snprintf(line, sizeof line, "BOT 0.28 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
         show(line, 0xFF00FF00U);
         return;
     }
@@ -1495,8 +1614,9 @@ void PvpBotModule::tick(sdk::Player* player) {
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
                                          "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on", "dive at it"};
-        std::snprintf(line, sizeof line, "BOT 0.27 MACE: %s | smash %d | taps %d real %d",
-                      Steps[static_cast<int>(combo)], smashes, hits, damaged);
+        std::snprintf(line, sizeof line, "BOT 0.28 MACE: %s | smash %d | taps %d real %d | hp %d%s",
+                      Steps[static_cast<int>(combo)], smashes, hits, damaged, seen,
+                      vitalsFromGame ? "" : " (screen)");
         show(line, 0xFF00FFFFU);
         return;
     }
@@ -1546,10 +1666,10 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.27 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | screen %d frames %s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.28 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "",
-                  screenWidth.load(), frames.load() > 0 ? "yes" : "NO");
+                  vitalsFromGame ? "hp from game" : frames.load() > 0 ? "hp from screen" : "NO hp");
     show(line, 0xFF00FF00U);
 }
 

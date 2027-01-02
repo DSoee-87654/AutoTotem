@@ -20,6 +20,7 @@ std::atomic_bool working{false};
 std::atomic_bool refused{false};
 // A tap that Android never answers would hold every later tap back for ever.
 std::atomic_llong startedAt{0};
+std::atomic_llong allowedMs{0};  // how long the tap on its way may take
 std::atomic_uint current{0};  // the tap that is allowed to clear "working"
 std::atomic_int hung{0};
 constexpr long long HungAfterMs = 1500;
@@ -35,13 +36,14 @@ void finished(unsigned turn) {
 }
 
 // Takes the turn for a new tap, giving up on one that has hung.
-bool claim(unsigned& turn) {
+bool claim(unsigned& turn, int holdMs) {
     if (working.exchange(true)) {
-        if (nowMs() - startedAt.load() < HungAfterMs || hung.load() >= MostHung) return false;
+        if (nowMs() - startedAt.load() < allowedMs.load() || hung.load() >= MostHung) return false;
         ++hung;
         __android_log_print(ANDROID_LOG_INFO, "PvpBot", "a tap hung, carrying on without it");
     }
     startedAt = nowMs();
+    allowedMs = holdMs + HungAfterMs;
     turn = ++current;
     return true;
 }
@@ -65,11 +67,11 @@ bool onGameScreen(JNIEnv* env) {
 
 // Instrumentation may touch the app's own window, but not from the app's main thread,
 // so each tap runs on its own short-lived thread.
-void send(float x, float y, int holdMs, unsigned turn) {
+void send(float x, float y, int holdMs, unsigned turn, bool anyScreen) {
     JNIEnv* env = nullptr;
     bool ok = false;
     if (javaVm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
-        if (!onGameScreen(env)) {
+        if (!anyScreen && !onGameScreen(env)) {
             ok = true;
         } else {
             jclass clock = env->FindClass("android/os/SystemClock");
@@ -167,10 +169,10 @@ bool screenSize(int& width, int& height) {
     return ok;
 }
 
-bool press(float x, float y, int holdMs) {
+bool press(float x, float y, int holdMs, bool anyScreen) {
     unsigned turn = 0;
-    if (!javaVm || !claim(turn)) return false;
-    std::thread(send, x, y, holdMs, turn).detach();
+    if (!javaVm || !claim(turn, holdMs)) return false;
+    std::thread(send, x, y, holdMs, turn, anyScreen).detach();
     return true;
 }
 
@@ -193,7 +195,7 @@ void sendBack(unsigned turn) {
 
 bool back() {
     unsigned turn = 0;
-    if (!javaVm || !claim(turn)) return false;
+    if (!javaVm || !claim(turn, 40)) return false;
     std::thread(sendBack, turn).detach();
     return true;
 }
