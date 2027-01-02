@@ -262,7 +262,7 @@ bool glideFromGround = false;
 
 // The mace move: wind charge under the feet, smash on the way down, pearl back down.
 enum class Combo { None, PickWind, Retreat, LookDown, Jump, PickMace, Air, Bounce, PickSpear, Lunge,
-                   PickElytra, Wear, Glide, Rocket, Climb, PickChest, Unwear };
+                   PickElytra, Wear, Glide, Rocket, Climb, PickChest, Unwear, Dive };
 Combo combo = Combo::None;
 int comboTicks = 0;   // time spent in the current step
 int comboPause = 60;  // ticks before the next mace move
@@ -843,7 +843,8 @@ void readVitals(sdk::Player* player) {
                        readAttributes<72>(context, health, food);
     vitalsFromGame = found;
     if (!found) return;
-    hearts = health > 0.0f ? std::min(10, static_cast<int>(std::ceil(health / 2.0f))) : -1;
+    // Whole hearts only, so nine points of health already count as low.
+    hearts = health > 0.0f ? std::clamp(static_cast<int>(health / 2.0f), 1, 10) : -1;
     hunger = food >= 0.0f ? static_cast<int>(std::ceil(food / 2.0f)) : -1;
 }
 
@@ -1096,6 +1097,8 @@ void runBag(const void* player) {
 }
 
 // Runs one tick of the mace move.
+bool healNeeded = false;  // the hearts are low: finish safely and eat
+
 void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, int difficulty) {
     ++comboTicks;
     const float flatX = target.aim.x - eye.x, flatZ = target.aim.z - eye.z;
@@ -1115,11 +1118,6 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         const bool far = flat > 0.5f;
         const sdk::Vec3 up{eye.x + (far ? flatX / flat : -std::sin(yaw)), eye.y + 4.0f,
                            eye.z + (far ? flatZ / flat : std::cos(yaw))};
-        turnToward(player, eye, up, 180.0f);
-    }
-    if (combo == Combo::PickChest || combo == Combo::Unwear) {
-        const float lean = flat > 0.01f ? std::clamp(flat / 8.0f, 0.15f, 1.0f) / flat : 0.0f;
-        const sdk::Vec3 up{eye.x + flatX * lean, eye.y + 4.0f, eye.z + flatZ * lean};
         turnToward(player, eye, up, 180.0f);
     }
     switch (combo) {
@@ -1272,7 +1270,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
                 pressedAgain = true;
                 nextStep(Combo::Glide);
             } else if (comboTicks >= 8 || eye.y - target.aim.y >= 8.0f) {
-                nextStep(Combo::PickChest);
+                nextStep(Combo::Dive);
             } else if (comboTicks >= 2 && comboTicks % 3 == 2 && !holds(player, "chestplate", "chestplate")) {
                 tapAt(slotPoint(elytraSlot));  // ready in the hand before the top
             }
@@ -1285,6 +1283,7 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         break;
     }
     case Combo::PickChest:
+        turnToward(player, eye, target.aim, 180.0f);
         if (holds(player, "chestplate", "chestplate")) {
             if (tapAt(UseButton)) nextStep(Combo::Unwear);
         } else if (comboTicks % 5 == 1) {
@@ -1292,13 +1291,32 @@ void runCombo(sdk::Player* player, const sdk::Vec3& eye, const Target& target, i
         }
         break;
     case Combo::Unwear:
+        turnToward(player, eye, target.aim, 180.0f);
         if (holds(player, "elytra", "elytra")) {
             wearingElytra = false;
-            nextStep(Combo::PickMace);
+            if (healNeeded) {
+                combo = Combo::None;  // go and eat instead
+                comboPause = 60;
+            } else {
+                nextStep(Combo::PickMace);
+            }
         } else if (comboTicks % 5 == 0) {
             tapAt(UseButton);
         }
         break;
+    case Combo::Dive: {
+        // Down to the mob with the elytra on, aimed a little over it so the ground is not hit.
+        const sdk::Vec3 over{target.aim.x, target.aim.y + 3.0f, target.aim.z};
+        turnToward(player, eye, over, 180.0f);
+        const bool ready = holds(player, "chestplate", "chestplate");
+        if (!ready && comboTicks % 3 == 1) tapAt(slotPoint(elytraSlot));
+        // Early enough that the change is done by the time the mob is reached.
+        const bool near = flat < 3.0f + speed * 4.0f && comboTicks >= 2;
+        const bool low = rise < 0.0f && eye.y - target.aim.y < 2.5f - rise * 4.0f;
+        if (ready && (near || low || comboTicks > 60) && tapAt(UseButton)) nextStep(Combo::Unwear);
+        else if (comboTicks > 90) nextStep(Combo::PickChest);
+        break;
+    }
     case Combo::None:
         break;
     }
@@ -1497,7 +1515,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
     if (bag != Bag::None) {
         runBag(player);
-        show(bagTo < 0 ? "BOT 0.32 BAG: new totem" : "BOT 0.32 BAG: refill", 0xFF00FFFFU);
+        show(bagTo < 0 ? "BOT 0.33 BAG: new totem" : "BOT 0.33 BAG: refill", 0xFF00FFFFU);
         return;
     }
 
@@ -1547,10 +1565,17 @@ void PvpBotModule::tick(sdk::Player* player) {
         startFlee(false);
     }
     lowTicks = seen >= 1 && seen <= LowHearts ? lowTicks + 1 : 0;
+    healNeeded = lowTicks > 6 && appleSlot >= 0 && m_difficulty > 0;
     if (flee == Flee::None && fleePause == 0 && lowTicks > 6 && scanSlot >= 9 && m_difficulty > 0 &&
         calibration.done) {
-        if (combo != Combo::None) endCombo(60);  // puts the chestplate back first
-        if (combo == Combo::None) startFlee(false);
+        // With the elytra on, the chestplate goes back first; anything else stops at once.
+        if (combo != Combo::None && wearingElytra && elytraSlot >= 0) {
+            if (combo != Combo::PickChest && combo != Combo::Unwear) nextStep(Combo::PickChest);
+        } else {
+            combo = Combo::None;
+            comboPause = 60;
+            startFlee(false);
+        }
     }
     // Nothing close and some hearts missing: eat before the next fight.
     if (flee == Flee::None && act == Act::None && combo == Combo::None && fleePause == 0 && scanSlot >= 9 &&
@@ -1622,7 +1647,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (combo == Combo::None && !equip(player, smash, weapon)) {
-        std::snprintf(line, sizeof line, "BOT 0.32: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
+        std::snprintf(line, sizeof line, "BOT 0.33: checking hotbar %d/9 | taps %d stuck %d%s%s | r%d", scanSlot + 1,
                       echoTaps.load(), tap::stuck(), tap::busy() ? " busy" : "", tap::failed() ? " REFUSED" : "",
                       restarts);
         show(line, 0xFF00FF00U);
@@ -1635,7 +1660,7 @@ void PvpBotModule::tick(sdk::Player* player) {
     }
 
     if (!calibrate(player)) {
-        std::snprintf(line, sizeof line, "BOT 0.32 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
+        std::snprintf(line, sizeof line, "BOT 0.33 ON: learning to turn... do not touch | stuck %d | r%d", tap::stuck(), restarts);
         show(line, 0xFF00FF00U);
         return;
     }
@@ -1661,8 +1686,8 @@ void PvpBotModule::tick(sdk::Player* player) {
         runCombo(player, eye, *best, m_difficulty);
         constexpr const char* Steps[] = {"", "wind charge", "back off", "look down", "jump", "mace", "in the air",
                                          "bounce", "spear", "lunge",
-                                         "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on"};
-        std::snprintf(line, sizeof line, "BOT 0.32 MACE: %s | smash %d | taps %d real %d | hp %d%s",
+                                         "elytra", "wear", "glide", "rocket", "climb", "chestplate", "armor on", "dive at it"};
+        std::snprintf(line, sizeof line, "BOT 0.33 MACE: %s | smash %d | taps %d real %d | hp %d%s",
                       Steps[static_cast<int>(combo)], smashes, hits, damaged, seen,
                       vitalsFromGame ? "" : " (screen)");
         show(line, 0xFF00FFFFU);
@@ -1714,7 +1739,7 @@ void PvpBotModule::tick(sdk::Player* player) {
         fallStartY = eye.y;
     }
 
-    std::snprintf(line, sizeof line, "BOT 0.32 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s", skillName,
+    std::snprintf(line, sizeof line, "BOT 0.33 ON %s: %s %.1f | %s | hp %d food %d | taps %d real %d%s | %s", skillName,
                   best->player ? "player" : "mob", best->distance, WeaponNames[static_cast<int>(weapon)],
                   seen, food, hits, damaged, tap::failed() ? " | taps REFUSED" : "",
                   vitalsFromGame ? "hp from game" : VitalStages[vitalStage]);
